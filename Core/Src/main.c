@@ -8,6 +8,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "ne_app.h"
 #include "ne_port.h"
 #include "ne_protocol.h"
 #include "ne_commands.h"
@@ -69,8 +70,9 @@ typedef enum {
    Реализация: Modules/ne_protocol/ne_port.c. */
 
 // === ВОЛАТИЛЬНЫЕ ПЕРЕМЕННЫЕ (общие между прерываниями и основным циклом) ===
-static volatile int16_t fast_cmd_value = 0;
-static volatile uint8_t fast_btn_pressed = 0;
+/* Каналы экрана и быстрая команда: состояние прикладного слоя
+   (Modules/ne_protocol/ne_app.c, без HAL — покрыто юнит-тестами). */
+static ne_app_state_t ne_app;
 static volatile uint8_t encoder_btn_pressed = 0;
 /* USER CODE END PD */
 
@@ -141,16 +143,13 @@ static SystemState_t currentState = STATE_POWER_ON;
 // === Float переменные обмена с ПК (IEEE 754) ===
 // Раньше писались Modbus holding-регистрами 0x1000-0x1007,
 // теперь — обработчиком команд NeModbus (NeOnPacket).
-static volatile FloatUnion_t holdingFloat0;
-static volatile FloatUnion_t holdingFloat1;
-static volatile FloatUnion_t holdingFloat2;
 static volatile FloatUnion_t holdingFloat3;
 
 /* === Фиксация результата испытания: L и D в момент максимума силы ===
-   Каналы (см. tools/modbus_debug/README.md):
-     0x1000-01 (holdingFloat0) = перемещение L
-     0x1002-03 (holdingFloat1) = сила F
-     0x1004-05 (holdingFloat2) = деформация D
+   Каналы (см. Modules/ne_protocol/ne_app.h):
+     ne_app.pos    = перемещение L
+     ne_app.strain = сила F
+     ne_app.deform = деформация D
    Логика: пока сила растёт — запоминаем максимум и соответствующие ему
    L и D. Как только сила упала после значимого максимума (срыв/разрыв) —
    результат фиксируется и на экран больше не обновляется. */
@@ -182,6 +181,8 @@ static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 static void TjcCommunicationInit(void);
 static void NeOnPacket(const ne_packet_t *pkt);
+static int NePortSend(uint16_t version, ne_cmd_t cmd,
+                      const uint8_t *data, uint16_t data_len);
 extern void intToStr(int num, char* str);
 extern void uart_send_char(char ch);
 extern void uart_send_string(char* str);
@@ -275,11 +276,6 @@ static void ProcessTjcRx(void)
     }
 }
 
-static float SanitiseFloat(float value)
-{
-    return isfinite(value) ? value : 0.0f;
-}
-
 /* Виджетам TJC (x0..x2) соответствует ТРИ знака после запятой, поэтому на
    экран уходят тысячные доли (value * TJC_VALUE_SCALE).
    ВАЖНО: число знаков у виджета и этот множитель обязаны совпадать, иначе
@@ -335,9 +331,9 @@ static uint8_t GraphValueToByte(float value, float channel_offset,
    пропустить момент срыва. */
 static void TrackForcePeak(void)
 {
-    const float current_f = SanitiseFloat(holdingFloat1.f);  /* сила, 0x1002 */
-    const float current_l = SanitiseFloat(holdingFloat0.f);  /* перемещение, 0x1000 */
-    const float current_d = SanitiseFloat(holdingFloat2.f);  /* деформация, 0x1004 */
+    const float current_f = ne_app_sanitise_float(ne_app.strain); /* сила */
+    const float current_l = ne_app_sanitise_float(ne_app.pos);    /* перемещение */
+    const float current_d = ne_app_sanitise_float(ne_app.deform); /* деформация */
 
     if (f_peak_locked != 0U) {
         return;                     /* результат уже зафиксирован */
@@ -385,9 +381,9 @@ void SwitchTechnology_Logic(void) {
     char txt_buf[12];
     static uint32_t lastSendTime = 0;
     float vals[3] = {
-        SanitiseFloat(holdingFloat0.f),
-        SanitiseFloat(holdingFloat1.f),
-        SanitiseFloat(holdingFloat2.f)
+        ne_app_sanitise_float(ne_app.pos),
+        ne_app_sanitise_float(ne_app.strain),
+        ne_app_sanitise_float(ne_app.deform)
     };
     static uint32_t addt_timeout = 0;
 
@@ -457,9 +453,9 @@ void SwitchTechnology_Logic(void) {
 
             /* После срыва показываем ЗАФИКСИРОВАННЫЙ результат испытания:
                максимум силы и соответствующие ему перемещение L и деформацию D. */
-            tjc_send_val("x0", "val", FloatToTjcValue(f_peak_locked ? f_peak_l_value : holdingFloat0.f));
-            tjc_send_val("x1", "val", FloatToTjcValue(f_peak_locked ? f_peak_value   : holdingFloat1.f));
-            tjc_send_val("x2", "val", FloatToTjcValue(f_peak_locked ? f_peak_d_value : holdingFloat2.f));
+            tjc_send_val("x0", "val", FloatToTjcValue(f_peak_locked ? f_peak_l_value : ne_app.pos));
+            tjc_send_val("x1", "val", FloatToTjcValue(f_peak_locked ? f_peak_value   : ne_app.strain));
+            tjc_send_val("x2", "val", FloatToTjcValue(f_peak_locked ? f_peak_d_value : ne_app.deform));
             tjc_send_val("x3", "val", FloatToTjcValue(holdingFloat3.f));
 
             {
@@ -647,6 +643,7 @@ int main(void)
     TjcCommunicationInit();
 
     /* USART1 — новый протокол NeModbus (вместо Modbus RTU slave 0x0A). */
+    ne_app_init(&ne_app, NePortSend);
     ne_port_init(&huart1, NeOnPacket);
 
     /* TIM4 DMA channels are configured by CubeMX in DMA_CIRCULAR mode.
@@ -957,103 +954,22 @@ static void MX_GPIO_Init(void)
 /*  NeModbus: обработчик команд от ПК (USART1)                        */
 /* ------------------------------------------------------------------ */
 /* Каналы экрана раньше приходили holding-регистрами Modbus:
-     0x1000-01  L (holdingFloat0)  -> NE_CMD_SET_TEST_SIGNAL_POSITION_VALUE
-     0x1002-03  F (holdingFloat1)  -> NE_CMD_SET_TEST_SIGNAL_STRAIN_VALUE
-     0x1004-05  D (holdingFloat2)  -> NE_CMD_SET_TEST_SIGNAL_DEFORMATION_VALUE
+     0x1000-01  L (ne_app.pos)     -> NE_CMD_SET_TEST_SIGNAL_POSITION_VALUE
+     0x1002-03  F (ne_app.strain)  -> NE_CMD_SET_TEST_SIGNAL_STRAIN_VALUE
+     0x1004-05  D (ne_app.deform)  -> NE_CMD_SET_TEST_SIGNAL_DEFORMATION_VALUE
      0x4002     быстрая команда    -> NE_CMD_SET_HW_CMD
-   Обслуживаются только команды, которые есть в Commands.h эталона
-   (pultwithgit): SET/GET_TEST_SIGNAL_* и SET/GET_HW_CMD.
-   Формат данных: float — 4 байта IEEE 754 big-endian, HW cmd — 2 байта
-   int16 big-endian. GET-команда возвращает текущее значение тем же кодом
-   команды; незнакомые команды игнорируются. */
-#define NE_VALUE_LEN    4u
-#define NE_WORD_LEN     2u  /* 16-битное поле: int16 или u16 */
-
-static int NePayloadFloat(const ne_packet_t *pkt, float *out)
+   Сами команды (проверка payload, NaN/Inf, ответы на GET) живут в
+   Modules/ne_protocol/ne_app.c — без HAL, чтобы их покрывали юнит-тесты.
+   Здесь остаётся только проводка к транспорту USART1. */
+static int NePortSend(uint16_t version, ne_cmd_t cmd, const uint8_t *data,
+                      uint16_t data_len)
 {
-    if ((pkt->data == NULL) || (pkt->data_len != NE_VALUE_LEN)) {
-        return 0;
-    }
-    *out = SanitiseFloat(ne_get_f32(pkt->data));
-    return 1;
+    return ne_port_send(version, cmd, data, data_len);
 }
 
-static int NePayloadI16(const ne_packet_t *pkt, int16_t *out)
-{
-    if ((pkt->data == NULL) || (pkt->data_len != NE_WORD_LEN)) {
-        return 0;
-    }
-    *out = (int16_t)ne_get_u16(pkt->data);
-    return 1;
-}
-
-static void NeSendFloat(ne_cmd_t cmd, float value)
-{
-    uint8_t payload[NE_VALUE_LEN];
-
-    ne_put_f32(payload, SanitiseFloat(value));
-    (void)ne_port_send(cmd, payload, (uint16_t)sizeof(payload));
-}
 static void NeOnPacket(const ne_packet_t *pkt)
 {
-    float value;
-    int16_t hw_cmd;
-
-    if (pkt == NULL) {
-        return;
-    }
-
-    switch (pkt->cmd) {
-    case NE_CMD_SET_TEST_SIGNAL_POSITION_VALUE:
-        if (NePayloadFloat(pkt, &value)) {
-            holdingFloat0.f = value;
-        }
-        break;
-
-    case NE_CMD_SET_TEST_SIGNAL_STRAIN_VALUE:
-        if (NePayloadFloat(pkt, &value)) {
-            holdingFloat1.f = value;
-        }
-        break;
-
-    case NE_CMD_SET_TEST_SIGNAL_DEFORMATION_VALUE:
-        if (NePayloadFloat(pkt, &value)) {
-            holdingFloat2.f = value;
-        }
-        break;
-
-    case NE_CMD_SET_HW_CMD:
-        if (NePayloadI16(pkt, &hw_cmd)) {
-            fast_cmd_value = hw_cmd;
-            /* Как и у регистра 0x4002: ненулевая команда = «нажато». */
-            fast_btn_pressed = (hw_cmd != 0) ? 1u : 0u;
-        }
-        break;
-
-    case NE_CMD_GET_TEST_SIGNAL_POSITION_VALUE:
-        NeSendFloat(pkt->cmd, holdingFloat0.f);
-        break;
-
-    case NE_CMD_GET_TEST_SIGNAL_STRAIN_VALUE:
-        NeSendFloat(pkt->cmd, holdingFloat1.f);
-        break;
-
-    case NE_CMD_GET_TEST_SIGNAL_DEFORMATION_VALUE:
-        NeSendFloat(pkt->cmd, holdingFloat2.f);
-        break;
-
-    case NE_CMD_GET_HW_CMD: {
-        uint8_t payload[NE_WORD_LEN];
-
-        ne_put_u16(payload, (uint16_t)fast_cmd_value);
-        (void)ne_port_send(pkt->cmd, payload, (uint16_t)sizeof(payload));
-        break;
-    }
-
-    default:
-        /* Остальные команды протокола пультом не обслуживаются. */
-        break;
-    }
+    ne_app_on_packet(&ne_app, pkt);
 }
 
 void ProcessButtons(void) {
@@ -1135,14 +1051,11 @@ void ProcessButtons(void) {
        has defined priority if both signals are active simultaneously. */
     if (((pressed_A | released_A) & ((1U << 6) | (1U << 7))) != 0U) {
         if ((current_A & (1U << 6)) != 0U) {
-            fast_cmd_value = 5;
-            fast_btn_pressed = 1U;
+            ne_app.hw_cmd = 5;
         } else if ((current_A & (1U << 7)) != 0U) {
-            fast_cmd_value = -5;
-            fast_btn_pressed = 1U;
+            ne_app.hw_cmd = -5;
         } else {
-            fast_cmd_value = 0;
-            fast_btn_pressed = 0U;
+            ne_app.hw_cmd = 0;
         }
     }
 

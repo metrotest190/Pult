@@ -80,6 +80,7 @@ C_SOURCES += \
 # NeProtocol — протокол обмена с ПК (ядро + транспорт USART1)
 C_SOURCES += \
     Modules/ne_protocol/ne_protocol.c \
+    Modules/ne_protocol/ne_app.c \
     Modules/ne_protocol/ne_port.c
 
 # Startup assembly (STM32F103C8Tx, Cortex-M3, GCC)

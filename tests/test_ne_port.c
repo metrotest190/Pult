@@ -338,7 +338,8 @@ static void test_send_path(void)
     CHECK(len > 0);
 
     /* Эталон шлёт перед пакетом два байта 0xFF — проверяем тот же префикс. */
-    CHECK_EQ(ne_port_send(NE_CMD_GET_TEST_SIGNAL_POSITION_VALUE, payload, 4),
+    CHECK_EQ(ne_port_send(NE_PROTO_VERSION_1,
+                          NE_CMD_GET_TEST_SIGNAL_POSITION_VALUE, payload, 4),
              len + 2);
     CHECK_EQ(stub_tx_len(), (uint16_t)(len + 2));
     CHECK_EQ(stub_tx()[0], 0xFFu);
@@ -346,10 +347,19 @@ static void test_send_path(void)
     CHECK(memcmp(stub_tx() + 2, expected, (size_t)len) == 0);
 
     /* Передатчик занят — второй ответ не ставится в очередь. */
-    CHECK_EQ(ne_port_send(NE_CMD_GET_HW_CMD, payload, 4), NE_ERR_NO_SPACE);
+    CHECK_EQ(ne_port_send(NE_PROTO_VERSION_1_1, NE_CMD_GET_HW_CMD, payload, 4),
+             NE_ERR_NO_SPACE);
 
+    /* Версия ответа берётся из аргумента: 0x0002 — как запрос версии 1.1. */
     stub_tx_complete();
-    CHECK(ne_port_send(NE_CMD_GET_HW_CMD, payload, 4) > 0);
+    len = ne_build_packet_ver(expected, sizeof(expected),
+                              NE_PROTO_VERSION_1_1,
+                              NE_CMD_GET_HW_CMD, payload, 4);
+    CHECK_EQ(ne_port_send(NE_PROTO_VERSION_1_1, NE_CMD_GET_HW_CMD, payload, 4),
+             len + 2);
+    CHECK_EQ(stub_tx()[2 + 3], (uint8_t)(NE_PROTO_VERSION_1_1 & 0xFFu));
+    CHECK(memcmp(stub_tx() + 2, expected, (size_t)len) == 0);
+    stub_tx_complete();
 }
 
 /* Максимальный payload 185 байт должен уходить целиком. Раньше TX-буфер
@@ -369,17 +379,17 @@ static void test_send_max_payload(void)
     CHECK_EQ(len, (int)(NE_MIN_PACKET_SIZE + NE_MAX_DATA_LEN));
 
     /* Больше максимального payload — отказ по размеру. */
-    CHECK_EQ(ne_port_send(NE_CMD_SET_MACHINE_PARAMS, data,
+    CHECK_EQ(ne_port_send(NE_PROTO_VERSION_1, NE_CMD_SET_MACHINE_PARAMS, data,
                           NE_MAX_DATA_LEN + 1u), NE_ERR_TOO_BIG);
 
-    CHECK_EQ(ne_port_send(NE_CMD_SET_MACHINE_PARAMS, data, NE_MAX_DATA_LEN),
-             len + 2);
+    CHECK_EQ(ne_port_send(NE_PROTO_VERSION_1, NE_CMD_SET_MACHINE_PARAMS, data,
+                          NE_MAX_DATA_LEN), len + 2);
     CHECK_EQ(stub_tx_len(), (uint16_t)(len + 2));
     CHECK(memcmp(stub_tx() + 2, expected, (size_t)len) == 0);
     CHECK(memcmp(stub_tx() + 2 + NE_HEAD_SIZE, data, NE_MAX_DATA_LEN) == 0);
 
     stub_tx_complete();
-    CHECK(ne_port_send(NE_CMD_GET_MODE, NULL, 0) > 0);
+    CHECK(ne_port_send(NE_PROTO_VERSION_1, NE_CMD_GET_MODE, NULL, 0) > 0);
 }
 
 int main(void)

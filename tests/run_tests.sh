@@ -45,6 +45,13 @@ compile_and_run test_ne_protocol \
   "$ROOT/tests/test_ne_protocol.c" \
   "$ROOT/Modules/ne_protocol/ne_protocol.c"
 
+# Прикладной слой: команды пульта без HAL (валидация payload, NaN, эхо).
+compile_and_run test_ne_app \
+  -I "$ROOT/Modules/ne_protocol" \
+  "$ROOT/tests/test_ne_app.c" \
+  "$ROOT/Modules/ne_protocol/ne_app.c" \
+  "$ROOT/Modules/ne_protocol/ne_protocol.c"
+
 # Транспорт: ne_port.c на заглушке HAL (тесты/stubs).
 compile_and_run test_ne_port \
   -I "$ROOT/tests/stubs" -I "$ROOT/Modules/ne_protocol" \

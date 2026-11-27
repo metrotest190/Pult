@@ -132,10 +132,6 @@ static volatile uint8_t tx_busy;
 static uint8_t  rx_acc[NE_PORT_RX_RING_SIZE];
 static uint16_t rx_acc_len;
 
-/* Версия, которой отвечаем: как в эталоне (pultwithgit) кадр 0x0002
-   имеет тот же формат, поэтому отвечаем версией принятого запроса. */
-static uint16_t tx_version = NE_PROTO_VERSION_CURRENT;
-
 void ne_port_init(UART_HandleTypeDef *u, ne_packet_handler_t h)
 {
     ne_uart = u;
@@ -150,7 +146,6 @@ void ne_port_init(UART_HandleTypeDef *u, ne_packet_handler_t h)
     frame_error_count = 0U;
     rx_timeout_count = 0U;
     last_rx_tick = HAL_GetTick();
-    tx_version = NE_PROTO_VERSION_CURRENT;
 
     /* Запуск приёма по 1 байту */
     if (HAL_UART_Receive_IT(ne_uart, &rx_buf_1, 1U) != HAL_OK) {
@@ -215,8 +210,8 @@ void ne_port_poll(void)
                                            &pkt, &consumed);
 
         if (status == NE_OK) {
-            /* Ответ — версией запроса (эталон отвечает 0x0002). */
-            tx_version = pkt.version;
+            /* Версию ответа выбирает прикладной слой: он передаёт её в
+               ne_port_send() из pkt->version (эхо запроса). */
             if (pkt_handler != NULL) {
                 pkt_handler(&pkt);
             }
@@ -253,7 +248,8 @@ void ne_port_poll(void)
     }
 }
 
-int ne_port_send(ne_cmd_t cmd, const uint8_t *data, uint16_t data_len)
+int ne_port_send(uint16_t version, ne_cmd_t cmd, const uint8_t *data,
+                 uint16_t data_len)
 {
     if (tx_busy) {
         return NE_ERR_NO_SPACE;
@@ -264,7 +260,7 @@ int ne_port_send(ne_cmd_t cmd, const uint8_t *data, uint16_t data_len)
 
     int len = ne_build_packet_ver(tx_buf + NE_PORT_TX_PREAMBLE_LEN,
                                   sizeof(tx_buf) - NE_PORT_TX_PREAMBLE_LEN,
-                                  tx_version, cmd, data, data_len);
+                                  version, cmd, data, data_len);
     if (len < 0) {
         return len;
     }

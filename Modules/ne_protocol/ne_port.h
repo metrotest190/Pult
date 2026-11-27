@@ -62,9 +62,13 @@ void ne_port_poll(void);
 /**
  * @brief Отправить пакет в USART1.
  *
- * @return длина отправленного пакета или отрицательный ne_status_t.
+ * @param version   версия протокола в кадре; для ответа на запрос —
+ *                  pkt->version (эталон отвечает версией запроса)
+ * @return длина отправленного пакета (с префиксом) или отрицательный
+ *         ne_status_t.
  */
-int ne_port_send(ne_cmd_t cmd, const uint8_t *data, uint16_t data_len);
+int ne_port_send(uint16_t version, ne_cmd_t cmd, const uint8_t *data,
+                 uint16_t data_len);
 
 /* ------------------------------------------------------------------ */
 /*  Диагностика                                                        */
