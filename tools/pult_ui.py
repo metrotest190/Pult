@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Окно имитатора пульта: экран с каналами и кнопки, как на пульте.
+
+Запускается из tools/pult_sim.py с флагом --ui. Экран повторяет главную
+страницу TJC-пульта: четыре поля каналов (перемещение L, сила F, деформация D,
+время T), график выбранного канала и значение энкодера; вторая страница —
+«Защиты», значения приходят ответами на запросы GET_PROTECTION_*.
+
+Кнопки шлют те же команды, что и пульт в эталоне (DataExchangeThread):
+
+    ПУСК           REMOTE_CONTROLLER_START_TEST  0x00100000
+    СТОП           REMOTE_CONTROLLER_STOP_TEST   0x00100001
+    АВАР. СТОП     EMERGENCY_STOP                0x02000001
+    СТОП ПОРШНЯ    STOP_PISTON                   0x02000013
+    УДЕРЖАТЬ       SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT 0x000000D6
+                   (payload — текущее перемещение, float32)
+    СБРОС НУЛЯ     POSITION_CALIBRATION_RESET    0x02000018,
+                   через 1 с POSITION_CALIBRATION 0x02000017 (sendNullDisplacementPos)
+    ЗАХВАТЫ        аппаратные кнопки пульта: в обмен не идут, только индикация
+"""
+import struct
+import time
+from collections import deque
+
+import tkinter as tk
+
+import pult_sim
+
+BG = "#0f1316"
+PANEL = "#161c20"
+SCREEN = "#05080a"
+BORDER = "#243036"
+FG = "#e6edf1"
+MUTED = "#8a99a3"
+ACCENT = "#39d0c0"
+RED = "#d9534f"
+
+CHANNELS = [
+    ("position", "L, мм", "перемещение"),
+    ("strain", "F, Н", "сила"),
+    ("deformation", "D, %", "деформация"),
+    ("time", "T, с", "время"),
+]
+
+PROTECTIONS = [
+    (0x01000025, "Перемещение, верх"),
+    (0x01000026, "Перемещение, низ"),
+    (0x01000027, "Перемещение, режим"),
+    (0x01000029, "Сила, верх"),
+    (0x0100002A, "Сила, низ"),
+    (0x0100002B, "Сила, режим"),
+    (0x0100008F, "Деформация, верх"),
+    (0x01000090, "Деформация, низ"),
+    (0x01000091, "Деформация, режим"),
+]
+
+CMD_START_TEST = 0x00100000
+CMD_STOP_TEST = 0x00100001
+CMD_EMERGENCY_STOP = 0x02000001
+CMD_STOP_PISTON = 0x02000013
+CMD_HOLD_POSITION = 0x000000D6
+CMD_POSITION_CAL = 0x02000017
+CMD_POSITION_CAL_RESET = 0x02000018
+
+HISTORY_LEN = 240
+
+
+class PultWindow:
+    """Экран и кнопки имитатора; обмен ведёт pult_sim.PultSim."""
+
+    def __init__(self, root, sim):
+        self.root = root
+        self.sim = sim
+        self.started = time.monotonic()
+
+        self.values = {name: None for name, _unit, _title in CHANNELS}
+        self.history = {name: deque(maxlen=HISTORY_LEN)
+                        for name, _unit, _title in CHANNELS}
+        self.protections = {}
+        self.board = {}
+        self.selected = "position"
+        self.encoder = 0
+        self.telemetry_count = 0
+        self.grip_top = False
+        self.grip_bottom = False
+
+        root.title("Пульт — имитатор (pultwithgit)")
+        root.configure(bg=BG)
+        root.geometry("760x690")
+        root.minsize(680, 620)
+
+        self._build()
+        root.after(100, self._refresh)
+
+    # ------------------------------------------------------------------
+    #  Построение окна
+    # ------------------------------------------------------------------
+    def _build(self):
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill="x", padx=12, pady=(10, 6))
+
+        tk.Label(header, text="ПУЛЬТ", bg=BG, fg=FG,
+                 font=("Segoe UI", 14, "bold")).pack(side="left")
+        tk.Label(header, text="  имитатор pultwithgit", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 9)).pack(side="left")
+
+        self.link_label = tk.Label(header, text="НЕТ СВЯЗИ", bg=BG, fg=RED,
+                                   font=("Segoe UI", 11, "bold"))
+        self.link_label.pack(side="right")
+        self.time_label = tk.Label(header, text="0 с", bg=BG, fg=MUTED,
+                                   font=("Consolas", 9))
+        self.time_label.pack(side="right", padx=(0, 12))
+
+        tabs = tk.Frame(self.root, bg=BG)
+        tabs.pack(fill="x", padx=12)
+        self.page_buttons = {}
+        for name, title in (("screen", "ЭКРАН"), ("protections", "ЗАЩИТЫ")):
+            button = tk.Button(tabs, text=title, command=lambda n=name: self._show(n),
+                               bg=PANEL, fg=FG, activebackground=BORDER,
+                               activeforeground=FG, relief="flat",
+                               font=("Segoe UI", 9, "bold"), padx=14, pady=3,
+                               cursor="hand2")
+            button.pack(side="left", padx=(0, 6))
+            self.page_buttons[name] = button
+
+        self.pages = tk.Frame(self.root, bg=BG)
+        self.pages.pack(fill="both", expand=True, padx=12, pady=6)
+        self.page_frames = {
+            "screen": self._build_screen_page(),
+            "protections": self._build_protections_page(),
+        }
+        self._show("screen")
+
+        self._build_buttons()
+        self._build_log()
+
+    def _build_screen_page(self):
+        page = tk.Frame(self.pages, bg=BG)
+
+        screen = tk.Frame(page, bg=SCREEN, highlightbackground=BORDER,
+                          highlightthickness=1)
+        screen.pack(fill="x")
+
+        grid = tk.Frame(screen, bg=SCREEN)
+        grid.pack(fill="x", padx=10, pady=(10, 4))
+        self.value_labels = {}
+        for index, (name, unit, title) in enumerate(CHANNELS):
+            cell = tk.Frame(grid, bg=SCREEN, highlightbackground=BORDER,
+                            highlightthickness=1, cursor="hand2")
+            cell.grid(row=index // 2, column=index % 2, sticky="nsew",
+                      padx=4, pady=4)
+            grid.grid_columnconfigure(index % 2, weight=1)
+
+            top = tk.Frame(cell, bg=SCREEN)
+            top.pack(fill="x", padx=8, pady=(4, 0))
+            tk.Label(top, text=unit, bg=SCREEN, fg=MUTED,
+                     font=("Segoe UI", 9)).pack(side="left")
+            tk.Label(top, text=title, bg=SCREEN, fg=BORDER,
+                     font=("Segoe UI", 8)).pack(side="right")
+
+            value = tk.Label(cell, text="—", bg=SCREEN, fg=FG, anchor="e",
+                             font=("Consolas", 24, "bold"))
+            value.pack(fill="x", padx=8, pady=(0, 6))
+            self.value_labels[name] = value
+
+            for widget in (cell, value, top):
+                widget.bind("<Button-1>", lambda _e, n=name: self._select(n))
+
+        self.graph = tk.Canvas(screen, height=120, bg=SCREEN,
+                               highlightthickness=0)
+        self.graph.pack(fill="x", padx=14, pady=(0, 6))
+
+        bottom = tk.Frame(screen, bg=SCREEN)
+        bottom.pack(fill="x", padx=14, pady=(0, 8))
+        self.selected_label = tk.Label(bottom, text="", bg=SCREEN, fg=ACCENT,
+                                       font=("Segoe UI", 9))
+        self.selected_label.pack(side="left")
+        self.encoder_label = tk.Label(bottom, text="энкодер: 0", bg=SCREEN,
+                                      fg=MUTED, font=("Consolas", 9))
+        self.encoder_label.pack(side="right")
+
+        return page
+
+    def _build_protections_page(self):
+        page = tk.Frame(self.pages, bg=BG)
+        panel = tk.Frame(page, bg=SCREEN, highlightbackground=BORDER,
+                         highlightthickness=1)
+        panel.pack(fill="x", padx=4, pady=4)
+
+        self.protection_labels = {}
+        for row, (cmd, title) in enumerate(PROTECTIONS):
+            tk.Label(panel, text=title, bg=SCREEN, fg=MUTED,
+                     font=("Segoe UI", 9), anchor="w").grid(
+                row=row, column=0, sticky="w", padx=10, pady=3)
+            value = tk.Label(panel, text="—", bg=SCREEN, fg=FG, anchor="e",
+                             font=("Consolas", 12, "bold"))
+            value.grid(row=row, column=1, sticky="e", padx=10)
+            self.protection_labels[cmd] = value
+        panel.grid_columnconfigure(1, weight=1)
+        return page
+
+    def _build_buttons(self):
+        frame = tk.Frame(self.root, bg=BG)
+        frame.pack(fill="x", padx=12, pady=(0, 6))
+        for column in range(3):
+            frame.grid_columnconfigure(column, weight=1)
+
+        self._button(frame, "ПУСК", self._start_test, row=0, column=0)
+        self._button(frame, "СТОП", self._stop_test, row=0, column=1)
+        self._button(frame, "АВАР. СТОП", self._emergency_stop, row=0,
+                     column=2, bg=RED, fg="white")
+        self._button(frame, "СТОП ПОРШНЯ", self._stop_piston, row=1, column=0)
+        self._button(frame, "УДЕРЖАТЬ", self._hold_position, row=1, column=1)
+        self._button(frame, "СБРОС НУЛЯ", self._reset_null, row=1, column=2)
+        self.grip_top_button = self._button(frame, "ЗАХВАТ ВЕРХ",
+                                            self._toggle_grip_top, row=2, column=0)
+        self.grip_bottom_button = self._button(frame, "ЗАХВАТ НИЗ",
+                                               self._toggle_grip_bottom, row=2, column=1)
+        encoder = tk.Frame(frame, bg=BG)
+        encoder.grid(row=2, column=2, sticky="nsew", padx=3, pady=3)
+        for column, (text, delta) in enumerate((("ЭНКОДЕР −", -1),
+                                                ("ЭНКОДЕР +", 1))):
+            tk.Button(encoder, text=text, command=lambda d=delta: self._encoder_step(d),
+                      bg=PANEL, fg=FG, activebackground=BORDER,
+                      activeforeground=FG, relief="flat",
+                      font=("Segoe UI", 9, "bold"), pady=6,
+                      cursor="hand2").grid(row=0, column=column, sticky="nsew")
+            encoder.grid_columnconfigure(column, weight=1)
+
+    def _button(self, parent, text, command, row, column, bg=PANEL, fg=FG):
+        button = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
+                           activebackground=BORDER, activeforeground=fg,
+                           relief="flat", font=("Segoe UI", 9, "bold"),
+                           pady=6, cursor="hand2")
+        button.grid(row=row, column=column, sticky="nsew", padx=3, pady=3)
+        return button
+
+    def _build_log(self):
+        frame = tk.Frame(self.root, bg=BG)
+        frame.pack(fill="both", expand=False, padx=12, pady=(0, 10))
+        self.log = tk.Text(frame, height=7, bg=SCREEN, fg=MUTED, relief="flat",
+                           font=("Consolas", 9), wrap="none")
+        self.log.pack(fill="both", expand=True)
+        self.log.configure(state="disabled")
+
+    # ------------------------------------------------------------------
+    #  Кнопки
+    # ------------------------------------------------------------------
+    def _send(self, cmd, data=b"", note=""):
+        name = pult_sim.NAMES.get(cmd, "0x%08X" % cmd)
+        suffix = (" (%s)" % note) if note else ""
+        if self.sim.command(cmd, data):
+            self._log("→ %s%s" % (name, suffix))
+        else:
+            self._log("→ %s%s — нет связи, команда не отправлена"
+                      % (name, suffix))
+
+    def _start_test(self):
+        self._send(CMD_START_TEST)
+
+    def _stop_test(self):
+        self._send(CMD_STOP_TEST)
+
+    def _emergency_stop(self):
+        self._send(CMD_EMERGENCY_STOP)
+
+    def _stop_piston(self):
+        self._send(CMD_STOP_PISTON)
+
+    def _hold_position(self):
+        position = self.values.get("position")
+        if position is None:
+            self._log("удержание: нет текущего перемещения в телеметрии")
+            return
+        self._send(CMD_HOLD_POSITION, struct.pack(">f", float(position)),
+                   "L = %.3f" % position)
+
+    def _reset_null(self):
+        # sendNullDisplacementPos(): сброс нуля, затем калибровка через 1 с.
+        self._send(CMD_POSITION_CAL_RESET, note="нуль перемещения")
+        self.root.after(1000, lambda: self._send(CMD_POSITION_CAL,
+                                                 note="калибровка"))
+
+    def _toggle_grip_top(self):
+        self.grip_top = not self.grip_top
+        self._apply_grip()
+        self._log("захват верх: %s (аппаратная кнопка, в обмен не идёт)"
+                  % ("закрыт" if self.grip_top else "открыт"))
+
+    def _toggle_grip_bottom(self):
+        self.grip_bottom = not self.grip_bottom
+        self._apply_grip()
+        self._log("захват низ: %s (аппаратная кнопка, в обмен не идёт)"
+                  % ("закрыт" if self.grip_bottom else "открыт"))
+
+    def _apply_grip(self):
+        for button, active in ((self.grip_top_button, self.grip_top),
+                               (self.grip_bottom_button, self.grip_bottom)):
+            button.configure(bg=ACCENT if active else PANEL,
+                             fg="#04231f" if active else FG)
+
+    def _encoder_step(self, delta=1):
+        self.encoder += delta
+        self.encoder_label.configure(text="энкодер: %d" % self.encoder)
+        self._log("энкодер: %d" % self.encoder)
+
+    # ------------------------------------------------------------------
+    #  Приём
+    # ------------------------------------------------------------------
+    def handle_frame(self, cmd, data):
+        if cmd == pult_sim.TM_SYNC_CHANNELS:
+            channels = pult_sim.decode_channels(data)
+            for name, value in channels.items():
+                if name not in self.values:
+                    continue
+                self.values[name] = value
+                self.history[name].append(value)
+            self.telemetry_count += 1
+            return
+
+        if cmd == pult_sim.TM_BOARD_STATUS:
+            board = pult_sim.decode_board_status(data)
+            if board != self.board:
+                self.board = board
+                self._log("плата: testStatus=%s, workMode=%s"
+                          % (board.get("test_status"), board.get("work_mode")))
+            return
+
+        for code, _title in PROTECTIONS:
+            if cmd == code:
+                self.protections[code] = struct.unpack(">f", data)[0] \
+                    if len(data) == 4 else data.hex(" ").upper()
+                self._protection_label(code)
+                return
+
+        name = pult_sim.NAMES.get(cmd, "0x%08X" % cmd)
+        if len(data) == 4:
+            self._log("rx %s = %.4f" % (name, struct.unpack(">f", data)[0]))
+        elif len(data) == 8:
+            self._log("rx %s = %.4f" % (name, struct.unpack(">d", data)[0]))
+        else:
+            self._log("rx %s: %s" % (name, data.hex(" ").upper()))
+
+    def on_event(self, kind, **fields):
+        if kind == "connect":
+            self.link_label.configure(text="СВЯЗЬ", fg=ACCENT)
+            self._log("связь установлена телеметрией — шлю firstMsg()")
+        elif kind == "disconnect":
+            self.link_label.configure(text="НЕТ СВЯЗИ", fg=RED)
+            self._log("5 с без телеметрии — связь потеряна")
+        elif kind == "handshake":
+            self.link_label.configure(text="НЕТ СВЯЗИ · FF FF", fg=RED)
+        elif kind == "tx" and not fields.get("batch"):
+            # пачку запросов в журнал не пишем: она уходит каждые 2 с
+            self._log("tx %s" % fields.get("name"))
+
+    # ------------------------------------------------------------------
+    #  Экран
+    # ------------------------------------------------------------------
+    def _show(self, name):
+        for page_name, frame in self.page_frames.items():
+            if page_name == name:
+                frame.pack(fill="both", expand=True)
+            else:
+                frame.pack_forget()
+        for page_name, button in self.page_buttons.items():
+            active = page_name == name
+            button.configure(bg=ACCENT if active else PANEL,
+                             fg="#04231f" if active else FG)
+
+    def _select(self, name):
+        self.selected = name
+        self._draw_graph()
+
+    def _protection_label(self, cmd):
+        value = self.protections.get(cmd)
+        if value is None:
+            text = "—"
+        elif isinstance(value, str):
+            text = value
+        elif cmd in (0x01000027, 0x0100002B, 0x01000091):
+            text = "%d" % int(value)
+        else:
+            text = "%.3f" % value
+        self.protection_labels[cmd].configure(text=text)
+
+    def _refresh(self):
+        for name, label in self.value_labels.items():
+            value = self.values[name]
+            label.configure(text="—" if value is None else
+                            ("%d" % value if name == "time" else "%.3f" % value))
+        self.encoder_label.configure(text="энкодер: %d" % self.encoder)
+        self.time_label.configure(text="%.0f с" % (time.monotonic() - self.started))
+        self._draw_graph()
+        self.root.after(100, self._refresh)
+
+    def _draw_graph(self):
+        canvas = self.graph
+        canvas.delete("all")
+        width = canvas.winfo_width() or 640
+        height = int(canvas["height"])
+        canvas.create_line(0, height - 1, width, height - 1, fill=BORDER)
+        canvas.create_text(6, 8, anchor="w", fill=MUTED,
+                           font=("Segoe UI", 8),
+                           text="график: " + dict(
+                               (n, u) for n, u, _t in CHANNELS)[self.selected])
+
+        points = list(self.history[self.selected])
+        if len(points) < 2:
+            return
+        low, high = min(points), max(points)
+        if high - low < 1e-9:
+            low, high = low - 1.0, high + 1.0
+        span = high - low
+        step = width / max(1, len(points) - 1)
+        coords = []
+        for index, value in enumerate(points):
+            x = index * step
+            y = height - 8 - (value - low) / span * (height - 24)
+            coords.extend((x, y))
+        canvas.create_line(*coords, fill=ACCENT, width=2)
+
+    def _log(self, text):
+        self.log.configure(state="normal")
+        self.log.insert("end", "%7.2f  %s\n"
+                        % (time.monotonic() - self.started, text))
+        lines = int(self.log.index("end-1c").split(".")[0])
+        if lines > 400:
+            self.log.delete("1.0", "100.0")
+        self.log.see("end")
+        self.log.configure(state="disabled")

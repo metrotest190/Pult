@@ -20,12 +20,18 @@
 TX стенда, общий GND, 115200 8N1, без flow control.
 
 Запуск:
+    python -X utf8 tools/pult_sim.py -p COM5 --ui       # окно: экран и кнопки
     python -X utf8 tools/pult_sim.py -p COM5
     python -X utf8 tools/pult_sim.py -p COM5 -v          # каждый кадр
     python -X utf8 tools/pult_sim.py --hex              # пачка кадрами, без порта
     python -X utf8 tools/pult_sim.py -p COM5 --send 0x02000017 --send 0x02000018
 
-Остановка — Ctrl+C. Код возврата 0 при штатном выходе.
+С --ui открывается окно (tools/pult_ui.py) с экраном пульта: четыре канала
+(L, F, D, T) из телеметрии TM_SYNC_CHANNELS, график выбранного канала,
+страница защит и кнопки, которые шлют те же команды, что и пульт эталона.
+
+Остановка — Ctrl+C (без --ui) или закрытие окна. Код возврата 0 при штатном
+выходе.
 """
 import argparse
 import struct
@@ -41,6 +47,17 @@ PREAMBLE = b"\xff\xff"         # DataExchangeThread::SendExt / sendHandshake
 TM_BOARD_STATUS = 0x08000000
 TM_SYNC_CHANNELS = 0x0800FFFF
 TELEMETRY = (TM_BOARD_STATUS, TM_SYNC_CHANNELS)
+
+# tmHandler(): каналы телеметрии и их типы (DataChannel.h).
+CHANNEL_TYPES = {
+    0x01: "position", 0x02: "strain", 0x03: "deformation",
+    0x04: "deformation2", 0x05: "deformation3",
+    0xF0: "time", 0xF1: "cycle", 0xF2: "diagnostics",
+}
+DATA_FORMATS = {
+    0x00: ">f", 0x01: ">d", 0x02: ">Q", 0x03: ">I", 0x04: ">H", 0x05: ">B",
+    0x06: ">q", 0x07: ">i", 0x08: ">h", 0x09: ">b",
+}
 
 # firstMsg(): два запроса, девять защит, три запроса о плате — ровно в этом
 # порядке эталон кладёт их в очередь повторов.
@@ -100,6 +117,117 @@ def parse(buf):
     return None
 
 
+def decode_channels(data):
+    """Payload TM_SYNC_CHANNELS -> {имя канала: первое значение}.
+
+    Формат Parser::tmHandler: u8 число каналов, u16 длина канала, затем на
+    каждый канал u8 тип канала, u8 тип данных и значения данных. Пульт берёт
+    только первое значение канала.
+    """
+    if len(data) < 3:
+        return {}
+    count = data[0]
+    chan_len = struct.unpack(">H", data[1:3])[0]
+    offset = 3
+    out = {}
+    for _ in range(count):
+        if offset + 2 > len(data):
+            break
+        chan_type = data[offset]
+        data_type = data[offset + 1]
+        offset += 2
+        fmt = DATA_FORMATS.get(data_type)
+        if fmt is None:
+            break
+        size = struct.calcsize(fmt)
+        if offset + size <= len(data):
+            out[CHANNEL_TYPES.get(chan_type, "channel_%02X" % chan_type)] = \
+                struct.unpack(fmt, data[offset:offset + size])[0]
+        offset += size * chan_len
+    return out
+
+
+def decode_board_status(data):
+    """Payload TM_BOARD_STATUS -> поля TMBoardStatus_t (25 байт для 0x0002)."""
+    if len(data) < 21:
+        return {}
+    serial, ident, mode, test_status = struct.unpack(">QQIB", data[:21])
+    out = {"serial": serial, "id": ident, "current_mode": mode,
+           "test_status": test_status}
+    if len(data) >= 25:
+        out["work_mode"] = struct.unpack(">I", data[21:25])[0]
+    return out
+
+
+def demo_channels(position, strain, deformation, seconds):
+    """Каналы для TM_SYNC_CHANNELS в формате Parser::tmHandler."""
+    parts = [
+        (0x01, struct.pack(">f", position)),
+        (0x02, struct.pack(">f", strain)),
+        (0x03, struct.pack(">f", deformation)),
+        (0xF0, struct.pack(">Q", int(seconds))),
+    ]
+    body = b"".join(bytes([chan, 0x00]) + data for chan, data in parts)
+    return bytes([len(parts)]) + struct.pack(">H", 1) + body
+
+
+# Ответы демо-стенда на запросы firstMsg(): значение float или готовые байты.
+DEMO_ANSWERS = {
+    0x0100008B: 1.0,
+    0x02200002: b"\x00\x00\x00\x07\x00\x00\x00\x01",
+    0x01000025: 100.0, 0x01000026: -100.0, 0x01000027: 1.0,
+    0x01000029: 200.0, 0x0100002A: -200.0, 0x0100002B: 0.0,
+    0x0100008F: 50.0, 0x01000090: -50.0, 0x01000091: 1.0,
+    0x04010000: b"pult-sim",
+    0x04010001: struct.pack(">d", 0.2),
+    0x04010002: b"stm32f103",
+}
+
+
+class DemoBench:
+    """Стенд за заглушкой для --demo: телеметрия и ответы без оборудования."""
+
+    def __init__(self, telemetry_period=0.05, board_period=0.5):
+        self.telemetry_period = telemetry_period
+        self.board_period = board_period
+        self.started = None
+        self.next_telemetry = 0.0
+        self.next_board = 0.0
+
+    def step(self, now, outgoing):
+        """Принять отправленные имитатором кадры, вернуть кадры стенда."""
+        if self.started is None:
+            self.started = now
+        elapsed = now - self.started
+        frames = []
+
+        for packet in outgoing:
+            parsed = parse(packet[2:]) if packet[:2] == PREAMBLE else None
+            if parsed is None:
+                continue
+            cmd, _data, _end = parsed
+            if cmd not in DEMO_ANSWERS:
+                continue
+            value = DEMO_ANSWERS[cmd]
+            payload = value if isinstance(value, bytes) else struct.pack(">f", value)
+            frames.append(frame(cmd, payload))
+
+        if now >= self.next_telemetry:
+            self.next_telemetry = now + self.telemetry_period
+            # Треугольник 0..50 мм: имитатор показывает живой график.
+            phase = elapsed % 10.0
+            position = phase * 5.0 if phase < 5.0 else (10.0 - phase) * 5.0
+            frames.append(frame(TM_SYNC_CHANNELS, demo_channels(
+                position, position * 2.0, position * 0.1, elapsed)))
+
+        if now >= self.next_board:
+            self.next_board = now + self.board_period
+            frames.append(frame(TM_BOARD_STATUS, struct.pack(
+                ">QQIBI", 0x1122334455667788, 0x99AABBCCDDEEFF00, 1, 0, 1)))
+
+        return frames
+
+
 def describe(cmd, data):
     """Читаемый вид принятого кадра."""
     name = NAMES.get(cmd, "0x%08X" % cmd)
@@ -134,6 +262,7 @@ class PultSim:
         self.started_at = None
         self.linked = False
         self.pending = []            # [(cmd, data, name)]
+        self.outbox = []             # команды кнопок, ещё не отправленные
         self.scripted_left = []
         self.next_handshake = None
         self.next_batch = None
@@ -184,6 +313,13 @@ class PultSim:
                             batch=False)
             self.scripted_left = []
 
+        if self.outbox:
+            for cmd, data in self.outbox:
+                out.append(PREAMBLE + frame(cmd, data, self.version))
+                self._event("tx", cmd=cmd, name=NAMES.get(cmd, "0x%08X" % cmd),
+                            batch=False)
+            self.outbox = []
+
         if self.pending and (self.next_batch is None or now >= self.next_batch):
             self.next_batch = now + self.repeat_delay
             for cmd, data, name in self.pending:
@@ -191,6 +327,14 @@ class PultSim:
                 self._event("tx", cmd=cmd, name=name, batch=True)
 
         return out
+
+    # -- команды с кнопок -----------------------------------------------
+    def command(self, cmd, data=b""):
+        """Поставить команду кнопки в отправку. Без связи — как SendExt: 0."""
+        if not self.linked:
+            return False
+        self.outbox.append((cmd, data))
+        return True
 
     # -- приём ----------------------------------------------------------
     def feed(self, chunk, now):
@@ -250,6 +394,50 @@ def parse_send(text):
     return cmd, data
 
 
+def run_ui(sim, port, demo=False):
+    """Окно с экраном и кнопками (tools/pult_ui.py); обмен — в цикле tkinter.
+
+    port=None с demo=True — встроенный стенд вместо оборудования.
+    """
+    import tkinter as tk
+    try:
+        from pult_ui import PultWindow
+    except ImportError as exc:
+        sys.exit("нет tkinter для --ui: %s" % exc)
+
+    root = tk.Tk()
+    ui = PultWindow(root, sim)
+    sim.on_event = ui.on_event
+    bench = DemoBench() if demo else None
+
+    def pump():
+        now = time.monotonic()
+        if port is not None:
+            waiting = port.in_waiting
+            if waiting:
+                for cmd, data, _name in sim.feed(port.read(waiting), now):
+                    ui.handle_frame(cmd, data)
+        outgoing = sim.tick(now)
+        if port is not None:
+            for payload in outgoing:
+                port.write(payload)
+            port.flush()
+        else:
+            replies = bench.step(now, outgoing)
+            if replies:
+                for cmd, data, _name in sim.feed(b"".join(replies), now):
+                    ui.handle_frame(cmd, data)
+        root.after(10, pump)
+
+    root.after(10, pump)
+    try:
+        root.mainloop()
+    finally:
+        if port is not None:
+            port.close()
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Имитатор пульта по эталону pultwithgit (UART, 115200 8N1)")
@@ -268,6 +456,10 @@ def main():
     ap.add_argument("--send", action="append", default=[], metavar="CMD[:HEX]",
                     help="команда, которую пульт шлёт сразу после установления "
                          "связи (можно несколько раз)")
+    ap.add_argument("--ui", action="store_true",
+                    help="окно с экраном пульта и кнопками")
+    ap.add_argument("--demo", action="store_true",
+                    help="окно с экраном и встроенным стендом вместо оборудования")
     ap.add_argument("--hex", action="store_true",
                     help="напечатать кадры пачки firstMsg() и выйти (порт не нужен)")
     ap.add_argument("-v", "--verbose", action="store_true",
@@ -286,8 +478,16 @@ def main():
             print("%-44s %s" % (name, packet.hex(" ").upper()))
         return 0
 
+    if args.demo:
+        print("демо-стенд: оборудование не нужно, закрыть окно — конец работы")
+        sim = PultSim(version=version, start_delay=args.start_delay,
+                      handshake_period=args.handshake, repeat_delay=args.repeat,
+                      disconnect_time=args.disconnect, on_event=None)
+        return run_ui(sim, None, demo=True)
+
     if not args.port:
-        sys.exit("нужен --port (или --hex, чтобы только напечатать кадры)")
+        sys.exit("нужен --port (или --hex — напечатать кадры, "
+                 "--demo — окно без оборудования)")
     try:
         import serial
     except ImportError:
@@ -316,13 +516,16 @@ def main():
                   handshake_period=args.handshake, repeat_delay=args.repeat,
                   disconnect_time=args.disconnect,
                   scripted=[parse_send(s) for s in args.send],
-                  on_event=on_event)
+                  on_event=None if args.ui else on_event)
 
     try:
         port = serial.Serial(args.port, args.baud, timeout=0,
                              rtscts=False, dsrdtr=False)
     except Exception as exc:
         sys.exit("не открыть %s: %s" % (args.port, exc))
+
+    if args.ui:
+        return run_ui(sim, port)
 
     print(stamp() + "имитатор пульта на %s, %d 8N1; остановка — Ctrl+C"
           % (args.port, args.baud))

@@ -140,5 +140,95 @@ check(codes[:2] == [0x02000017, 0x0100008B],
       "сначала заданная команда, затем пачка")
 check(len(codes) == 15, "всего 15 кадров")
 
+print("\n== 9. кнопки пульта (команды с экрана) ==")
+s = make()
+s.tick(0.0)
+check(s.command(0x00100000) is False, "без связи команда не уходит (как SendExt)")
+s.feed(tm(), 9.5)
+check(s.command(0x00100000) is True, "со связью команда ставится в отправку")
+codes = [cmd for cmd, _ in decoded(s.tick(9.6))]
+check(codes and codes[0] == 0x00100000, "команда кнопки ушла раньше пачки запросов")
+s.feed(tm(), 9.7)
+check(s.tick(10.0) == [], "команда кнопки не повторяется в очереди")
+
+print("\n== 10. разбор телеметрии для экрана ==")
+channels = bytes([2]) + struct.pack(">H", 1) \
+    + bytes([0x01, 0x00]) + struct.pack(">f", 12.5) \
+    + bytes([0x02, 0x00]) + struct.pack(">f", -3.0)
+parsed = sim.decode_channels(channels)
+check(parsed == {"position": 12.5, "strain": -3.0}, "каналы TM_SYNC_CHANNELS")
+check(sim.decode_channels(b"") == {}, "короткий payload не роняет разбор")
+board = sim.decode_board_status(struct.pack(">QQIBI", 1, 2, 3, 4, 5))
+check(board.get("test_status") == 4 and board.get("work_mode") == 5,
+      "статус платы TM_BOARD_STATUS")
+check("work_mode" not in sim.decode_board_status(struct.pack(">QQIB", 1, 2, 3, 4)),
+      "для 21-байтного статуса work_mode нет")
+
+print("\n== 11. окно с экраном и кнопками ==")
+try:
+    import tkinter as tk
+    import pult_ui
+
+except Exception as exc:  # нет tkinter — не провал
+    print("  SKIP: окно не проверить (%s)" % exc)
+else:
+    s = make()
+    s.tick(0.0)
+    s.feed(tm(), 9.5)
+    s.tick(9.6)
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        ui = pult_ui.PultWindow(root, s)
+        s.on_event = ui.on_event
+        ui.on_event("connect")
+        ui.handle_frame(sim.TM_SYNC_CHANNELS, channels)
+        ui.handle_frame(sim.TM_BOARD_STATUS, struct.pack(">QQIBI", 1, 2, 3, 4, 5))
+        ui.handle_frame(0x01000025, struct.pack(">f", 100.0))
+        ui._refresh()
+        root.update()
+        check(ui.value_labels["position"]["text"] == "12.500",
+              "на экране появилось перемещение L")
+        check(ui.protection_labels[0x01000025]["text"] == "100.000",
+              "на странице защит верхний предел перемещения")
+        check(ui.link_label["text"] == "СВЯЗЬ", "индикатор связи включён")
+        ui._toggle_grip_top()
+        check(ui.grip_top and ui.grip_top_button["bg"] == pult_ui.ACCENT,
+              "кнопка захвата подсвечивается")
+        ui._hold_position()
+        codes = [cmd for cmd, _ in decoded(s.tick(9.7))]
+        check(0x000000D6 in codes, "«удержать» отправила текущее L")
+        ui._reset_null()
+        codes = [cmd for cmd, _ in decoded(s.tick(9.8))]
+        check(0x02000018 in codes, "сброс нуля отправлен")
+        ui._encoder_step()
+        check(ui.encoder == 1, "энкодер считает шаги")
+        ui._show("protections")
+        check(ui.page_frames["protections"].winfo_manager() == "pack",
+              "страница защит открывается")
+    finally:
+        root.destroy()
+
+print("\n== 12. демо-стенд без оборудования ==")
+s = make()
+bench = sim.DemoBench()
+channels = {}
+for step in range(400):                     # 20 с виртуального времени
+    now = step * 0.05
+    outgoing = s.tick(now)
+    replies = bench.step(now, outgoing)
+    for packet in replies:
+        parsed = sim.parse(packet)
+        if parsed and parsed[0] == sim.TM_SYNC_CHANNELS:
+            channels = sim.decode_channels(parsed[1])
+    if replies:
+        s.feed(b"".join(replies), now)
+check(s.linked, "демо-стенд поднял связь")
+check(len(s.pending) == 0, "на все запросы firstMsg() пришли ответы")
+check(channels.get("position") is not None and 0.0 <= channels["position"] <= 50.0,
+      "в телеметрии живое перемещение (треугольник 0..50)")
+check(set(channels) >= {"position", "strain", "deformation", "time"},
+      "в каналах есть L, F, D и время")
+
 print("\nИтог: %d проверок, провалов %d" % (checks, failed))
 sys.exit(1 if failed else 0)
