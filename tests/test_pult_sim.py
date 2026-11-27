@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Проверка имитатора пульта (tools/pult_sim.py) без порта и без стенда.
+
+Стенд подменяется вызовами feed()/tick() с ручным временем, поэтому проверяется
+ровно поведение эталона: START_DELAY, рукопожатие FF FF раз в 5 с, пачка
+firstMsg() после телеметрии, повтор раз в 2 с, снятие ответа из очереди и
+разрыв связи через 5 с без телеметрии.
+"""
+import os
+import struct
+import sys
+import zlib
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                os.pardir, "tools"))
+
+import pult_sim as sim  # noqa: E402
+
+checks = 0
+failed = 0
+
+
+def check(ok, text):
+    global checks, failed
+    checks += 1
+    if not ok:
+        failed += 1
+    print("  [%s] %s" % ("OK" if ok else "FAIL", text))
+
+
+def tm(version=sim.DEFAULT_VERSION, cmd=sim.TM_BOARD_STATUS, work_mode=1):
+    payload = struct.pack(">QQIBI", 0x1122334455667788, 0x99AABBCCDDEEFF00,
+                          1, 0, work_mode)
+    return sim.PREAMBLE + sim.frame(cmd, payload, version)
+
+
+def decoded(frames):
+    """[(cmd, data)] из отправленных имитатором кадров (с префиксом FF FF)."""
+    out = []
+    for packet in frames:
+        if packet[:2] != sim.PREAMBLE:
+            out.append((None, b""))
+            continue
+        parsed = sim.parse(packet[2:])
+        cmd, data, end = parsed if parsed else (None, b"", 0)
+        out.append((cmd, data) if end == len(packet) - 2 else (None, b""))
+    return out
+
+
+def make(**kwargs):
+    params = dict(start_delay=4.0, handshake_period=5.0, repeat_delay=2.0,
+                  disconnect_time=5.0)
+    params.update(kwargs)
+    return sim.PultSim(**params)
+
+
+print("== 1. старт: молчание 4 с, затем FF FF раз в 5 с ==")
+s = make()
+check(s.tick(0.0) == [], "на старте кадров нет")
+check(s.tick(3.9) == [], "до START_DELAY молчит")
+check(s.tick(5.0) == [], "на 5-й секунде ещё молчит (таймер пошёл после 4 с)")
+check(s.tick(9.0) == [sim.PREAMBLE], "на 9-й секунде — ровно FF FF")
+check(s.tick(10.0) == [], "между рукопожатиями тишина")
+check(s.tick(14.0) == [sim.PREAMBLE], "следующее FF FF через 5 с")
+check(len(tm()) == 2 + 10 + 25 + 4, "кадр телеметрии: префикс, шапка, 25 байт, CRC")
+
+print("\n== 2. телеметрия включает связь и пачку firstMsg() ==")
+s = make()
+s.tick(0.0)
+s.tick(9.0)
+got = s.feed(tm(), 9.5)
+check(len(got) == 1 and got[0][0] == sim.TM_BOARD_STATUS, "телеметрия принята")
+check(s.linked, "связь установлена")
+frames = s.tick(9.6)
+check(len(frames) == 14, "пачка из 14 запросов")
+codes = [cmd for cmd, _ in decoded(frames)]
+check(codes == [cmd for cmd, _, _ in sim.FIRST_MSG], "коды и порядок как в firstMsg()")
+check(all(packet[:2] == sim.PREAMBLE for packet in frames), "у всех кадров префикс FF FF")
+check(all(struct.unpack(">H", packet[4:6])[0] == sim.DEFAULT_VERSION
+          for packet in frames), "версия во всех кадрах 0x0002")
+check(all(sim.parse(packet[2:]) is not None for packet in frames),
+      "у всех кадров верный CRC32")
+glob_var = [data for cmd, data in decoded(frames) if cmd == 0x02200002]
+check(glob_var == [b"\x00\x00\x00\x07"], "GET_GLOBAL_VARIABLE шлётся с данными 00 00 00 07")
+
+print("\n== 3. повторы раз в 2 с ==")
+check(s.tick(10.0) == [], "через 0.4 с после пачки повтора нет")
+repeat = s.tick(11.7)
+check(len(repeat) == 14, "через 2 с пачка повторяется целиком")
+check(len(s.tick(13.8)) == 14, "повтор идёт каждые 2 с")
+s.feed(tm(), 13.9)
+check(s.linked, "телеметрия связь не рвёт")
+
+print("\n== 4. ответ снимает запрос из очереди ==")
+s.feed(sim.PREAMBLE + sim.frame(0x0100008B, struct.pack(">f", 1.5)), 14.0)
+codes = [cmd for cmd, _ in decoded(s.tick(16.0))]
+check(0x0100008B not in codes and len(codes) == 13,
+      "ответ на GET_CONST_DISP_SET_SPEED убрал этот запрос")
+
+print("\n== 5. 5 с без телеметрии — разрыв и снова рукопожатие ==")
+s = make()
+s.tick(0.0)
+s.tick(9.0)
+s.feed(tm(), 9.5)
+check(s.linked, "связь установлена")
+s.tick(9.6)
+check(s.tick(20.5) == [], "через 11 с без телеметрии кадров нет")
+check(not s.linked, "связь сброшена")
+check(s.tick(20.6) == [sim.PREAMBLE], "после разрыва сразу FF FF")
+check(s.tick(26.5) == [sim.PREAMBLE], "дальше рукопожатие снова раз в 5 с")
+s.feed(tm(), 27.0)
+check(len(s.tick(27.1)) == 14, "после новой телеметрии пачка уходит заново")
+
+print("\n== 6. приёмник отбрасывает мусор ==")
+s = make()
+s.tick(0.0)
+s.tick(9.0)
+bad = bytearray(sim.PREAMBLE + sim.frame(0x0100008B, b""))
+bad[-1] ^= 0xFF
+check(s.feed(bytes(bad), 9.5) == [], "битый CRC не принимается")
+check(s.feed(b"\x00\x11\x22\x33" * 4, 9.6) == [], "мусор без стартового слова пропускается")
+v0 = sim.PREAMBLE + sim.frame(0x0100008B, b"", version=0)
+check(s.feed(v0, 9.7) == [], "версия 0 в эталоне не разбирается и отбрасывается")
+
+print("\n== 7. TM_SYNC_CHANNELS тоже включает связь ==")
+s = make()
+s.tick(0.0)
+s.feed(tm(cmd=sim.TM_SYNC_CHANNELS), 9.5)
+check(s.linked, "связь по TM_SYNC_CHANNELS")
+check(len(s.tick(9.6)) == 14, "и пачка firstMsg() тоже уходит")
+
+print("\n== 8. --send уходит сразу после связи ==")
+s = make(scripted=[(0x02000017, b"")])
+s.tick(0.0)
+s.feed(tm(), 9.5)
+frames = s.tick(9.6)
+codes = [cmd for cmd, _ in decoded(frames)]
+check(codes[:2] == [0x02000017, 0x0100008B],
+      "сначала заданная команда, затем пачка")
+check(len(codes) == 15, "всего 15 кадров")
+
+print("\nИтог: %d проверок, провалов %d" % (checks, failed))
+sys.exit(1 if failed else 0)
