@@ -60,9 +60,9 @@ def build(cmd, data=b""):
     return body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
 
 
-def parse(buf):
-    """Первый валидный пакет в буфере -> (cmd, data) или None."""
-    i = 0
+def parse(buf, start=0):
+    """Первый валидный пакет с позиции start -> (cmd, data, end) или None."""
+    i = start
     while True:
         i = buf.find(b"\xA5\x5A", i)
         if i < 0:
@@ -82,7 +82,7 @@ def parse(buf):
         if (zlib.crc32(body) & 0xFFFFFFFF) != crc:
             i += 1
             continue
-        return cmd, chunk[10:10 + ln]
+        return cmd, chunk[10:10 + ln], i + total
 
 
 def payload(command, value):
@@ -188,6 +188,12 @@ def main():
 
     cmd = CMD[args.command]
     pkt = build(cmd, payload(args.command, args.value))
+    # Длина payload в ответе: float32 для get-*, int16 для get-hw.
+    expect_len = 0
+    if args.command in GET_FLOAT:
+        expect_len = 4
+    elif args.command == "get-hw":
+        expect_len = 2
     if (args.corrupt_crc or args.bad_version or args.garbage > 0
             or args.truncate is not None):
         pkt = corrupt(pkt, args.bad_version, args.corrupt_crc,
@@ -233,15 +239,26 @@ def main():
 
             deadline = time.time() + args.timeout
             buf = b""
+            pos = 0
             while time.time() < deadline:
                 buf += port.read(port.in_waiting or 1)
-                got = parse(buf)
-                if got:
-                    print("rx: %s" % describe(*got))
+                while True:
+                    got = parse(buf, pos)
+                    if got is None:
+                        break
+                    rx_cmd, rx_data, pos = got
+                    # Полудуплекс RS-485: собственный запрос возвращается эхом —
+                    # тот же код, но с payload запроса (у GET_* — пустым).
+                    # Эхо пропускаем, настоящий ответ ждём дальше.
+                    if len(rx_data) != expect_len:
+                        continue
+                    print("rx: %s" % describe(rx_cmd, rx_data))
                     if sender is not None:
-                        webhook_response(sender, args.command, got[0], got[1],
+                        webhook_response(sender, args.command, rx_cmd, rx_data,
                                          args.port)
                     return
+                if pos > 4096:
+                    buf, pos = buf[pos:], 0
         if sender is not None:
             sender.send("pult.link.timeout", {
                 "command": args.command, "port": args.port,

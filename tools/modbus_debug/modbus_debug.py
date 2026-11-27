@@ -581,7 +581,7 @@ def cmd_list_ports(args):
 def main():
     ap = argparse.ArgumentParser(
         description="Отладчик Modbus RTU slave (пульт разрывной машины). "
-                    "Master на COM-порту, 4-проводный RS485.")
+                    "Master на COM-порту, RS-485 A/B с автонаправлением.")
     ap.add_argument("--port", default="COM12", help="COM-порт (по умолчанию COM12)")
     ap.add_argument("--baud", type=int, default=115200, help="скорость (по умолчанию 115200)")
     ap.add_argument("--addr", type=lambda s: int(s, 0), default=0x0A,
