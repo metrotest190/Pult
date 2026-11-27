@@ -203,6 +203,22 @@ else:
         check(0x02000018 in codes, "сброс нуля отправлен")
         ui._encoder_step()
         check(ui.encoder == 1, "энкодер считает шаги")
+        ui._piston_start(1)
+        frames = decoded(s.tick(9.9))
+        codes = [cmd for cmd, _ in frames]
+        check(0x0000100E in codes, "ВВЕРХ начал ход штока")
+        start = [data for cmd, data in frames if cmd == 0x0000100E][0]
+        check(struct.unpack(">d", start[:8])[0] > 0,
+              "вверх — положительное направление (DBL_MAX)")
+        check(struct.unpack(">d", start[8:])[0]
+              == pult_ui.SPEED / pult_ui.SPEED_DIVISOR,
+              "скорость медленного хода = speed / speed_divisor")
+        check(0x000000D6 in codes, "сразу после старта — удержание координаты")
+        ui._piston_stop()
+        codes = [cmd for cmd, _ in decoded(s.tick(10.0))]
+        check(0x02000013 in codes, "отпускание кнопки — STOP_PISTON")
+        check(ui.piston_dir == 0 and ui.piston_timer is None,
+              "после стопа тикер движения снят")
         ui._show("protections")
         check(ui.page_frames["protections"].winfo_manager() == "pack",
               "страница защит открывается")

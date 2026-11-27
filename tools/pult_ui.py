@@ -18,8 +18,15 @@
     СБРОС НУЛЯ     POSITION_CALIBRATION_RESET    0x02000018,
                    через 1 с POSITION_CALIBRATION 0x02000017 (sendNullDisplacementPos)
     ЗАХВАТЫ        аппаратные кнопки пульта: в обмен не идут, только индикация
+    ВВЕРХ          up_key:   медленный ход штока вверх (Traverse::moveUpSlow)
+    ВНИЗ           down_key: медленный ход штока вниз (Traverse::moveDownSlow)
+                   нажатие — SET_CONST_DISPLACEMENT_MODE (±DBL_MAX, скорость),
+                   каждые 90 мс — удержание 0x000000D6 (REPEAT_MOVE),
+                   отпускание — STOP_PISTON (как StateControl::moveBtnPress)
 """
+import math
 import struct
+import sys
 import time
 from collections import deque
 
@@ -62,6 +69,15 @@ CMD_STOP_PISTON = 0x02000013
 CMD_HOLD_POSITION = 0x000000D6
 CMD_POSITION_CAL = 0x02000017
 CMD_POSITION_CAL_RESET = 0x02000018
+CMD_SET_CONST_DISPLACEMENT_MODE = 0x0000100E
+
+# Настройки движения из src/main.cpp эталона (settings_vals).
+SPEED = 4.0                 # speed, мм/с
+SPEED_DIVISOR = 2.0         # speed_divisor: во сколько раз медленнее ход кнопкой
+PISTON_DIRECTION = 1        # piston_direction
+MAIN_PISTON_DIRECTION = 1   # main_piston_direction; в эталоне по умолчанию 0 —
+                            # тогда Traverse::moveTraverse не шлёт движение
+PISTON_TICK_MS = 90         # REPEAT_MOVE из Traverse.cpp
 
 HISTORY_LEN = 240
 
@@ -81,6 +97,8 @@ class PultWindow:
         self.board = {}
         self.selected = "position"
         self.encoder = 0
+        self.piston_dir = 0
+        self.piston_timer = None
         self.telemetry_count = 0
         self.grip_top = False
         self.grip_bottom = False
@@ -213,10 +231,10 @@ class PultWindow:
         self._button(frame, "СТОП ПОРШНЯ", self._stop_piston, row=1, column=0)
         self._button(frame, "УДЕРЖАТЬ", self._hold_position, row=1, column=1)
         self._button(frame, "СБРОС НУЛЯ", self._reset_null, row=1, column=2)
-        self.grip_top_button = self._button(frame, "ЗАХВАТ ВЕРХ",
-                                            self._toggle_grip_top, row=2, column=0)
-        self.grip_bottom_button = self._button(frame, "ЗАХВАТ НИЗ",
-                                               self._toggle_grip_bottom, row=2, column=1)
+        self.move_up_button = self._hold_button(frame, "▲ ВВЕРХ", 1,
+                                                row=2, column=0)
+        self.move_down_button = self._hold_button(frame, "▼ ВНИЗ", -1,
+                                                  row=2, column=1)
         encoder = tk.Frame(frame, bg=BG)
         encoder.grid(row=2, column=2, sticky="nsew", padx=3, pady=3)
         for column, (text, delta) in enumerate((("ЭНКОДЕР −", -1),
@@ -227,6 +245,22 @@ class PultWindow:
                       font=("Segoe UI", 9, "bold"), pady=6,
                       cursor="hand2").grid(row=0, column=column, sticky="nsew")
             encoder.grid_columnconfigure(column, weight=1)
+        self.grip_top_button = self._button(frame, "ЗАХВАТ ВЕРХ",
+                                            self._toggle_grip_top, row=3, column=0)
+        self.grip_bottom_button = self._button(frame, "ЗАХВАТ НИЗ",
+                                               self._toggle_grip_bottom, row=3, column=1)
+
+    def _hold_button(self, parent, text, direction, row, column):
+        """Кнопка движения штока: ход на нажатии, стоп на отпускании."""
+        button = tk.Button(parent, text=text, bg=PANEL, fg=FG,
+                           activebackground=BORDER, activeforeground=FG,
+                           relief="flat", font=("Segoe UI", 9, "bold"),
+                           pady=6, cursor="hand2")
+        button.grid(row=row, column=column, sticky="nsew", padx=3, pady=3)
+        button.bind("<ButtonPress-1>",
+                    lambda _e, d=direction: self._piston_start(d))
+        button.bind("<ButtonRelease-1>", lambda _e: self._piston_stop())
+        return button
 
     def _button(self, parent, text, command, row, column, bg=PANEL, fg=FG):
         button = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
@@ -299,6 +333,42 @@ class PultWindow:
                                (self.grip_bottom_button, self.grip_bottom)):
             button.configure(bg=ACCENT if active else PANEL,
                              fg="#04231f" if active else FG)
+
+    def _piston_start(self, key_dir):
+        """Нажата ВВЕРХ (+1) или ВНИЗ (−1): медленный ход, как в эталоне."""
+        if self.piston_dir:
+            self._piston_stop()
+        direction = key_dir * PISTON_DIRECTION * MAIN_PISTON_DIRECTION
+        if direction == 0:
+            self._log("вверх/вниз: движение запрещено "
+                      "(main_piston_direction = 0)")
+            return
+        direction = 1 if direction > 0 else -1
+        self.piston_dir = key_dir
+        speed = SPEED / SPEED_DIVISOR if SPEED_DIVISOR > 0 else SPEED
+        self._send(CMD_SET_CONST_DISPLACEMENT_MODE,
+                   struct.pack(">dd", math.copysign(sys.float_info.max,
+                                                   direction), speed),
+                   "%s, %.3f мм/с" % ("вверх" if key_dir > 0 else "вниз", speed))
+        self._piston_hold()
+
+    def _piston_hold(self):
+        """Traverse::forTickerAttach: удержание координаты каждые 90 мс."""
+        self.piston_timer = None
+        if not self.piston_dir:
+            return
+        self._send(CMD_HOLD_POSITION, b"", "удержание при движении")
+        self.piston_timer = self.root.after(PISTON_TICK_MS, self._piston_hold)
+
+    def _piston_stop(self):
+        """Кнопка отпущена: STOP_PISTON и снятие тикера, как Traverse::Stop."""
+        if self.piston_timer is not None:
+            self.root.after_cancel(self.piston_timer)
+            self.piston_timer = None
+        if not self.piston_dir:
+            return
+        self.piston_dir = 0
+        self._send(CMD_STOP_PISTON, b"", "кнопка вверх/вниз отпущена")
 
     def _encoder_step(self, delta=1):
         self.encoder += delta
