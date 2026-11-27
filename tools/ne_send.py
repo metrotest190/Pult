@@ -117,7 +117,7 @@ def corrupt(pkt, bad_version=False, bad_crc=False, garbage=0, truncate=None):
     """
     out = pkt
     if bad_version:
-        out = out[:2] + struct.pack(">H", VERSION + 1) + out[4:]
+        out = out[:2] + struct.pack(">H", 0) + out[4:]
         out = out[:-4] + struct.pack(">I", zlib.crc32(out[:-4]) & 0xFFFFFFFF)
     if bad_crc:
         out = out[:-1] + bytes([out[-1] ^ 0xFF])
@@ -165,7 +165,7 @@ def main():
     ap.add_argument("--corrupt-crc", action="store_true",
                     help="испортить CRC (пульт должен молчать)")
     ap.add_argument("--bad-version", action="store_true",
-                    help="версия 0x0002 с верным CRC (пульт должен молчать)")
+                    help="версия 0x0000 с верным CRC (пульт должен молчать)")
     ap.add_argument("--webhook", action="store_true",
                     help="отправить ответ и таймаут в Svix (нужен SVIX_API_KEY)")
     args = ap.parse_args()

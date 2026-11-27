@@ -710,8 +710,8 @@ typedef uint32_t ne_cmd_t;
 #define NE_CMD_TM_ONCE_CONNECTED                                    0x08101000u
 #define NE_CMD_TM_ONCE_RUNTIME_ERROR                                0x081FFFFFu
 #define NE_CMD_REMOTE_CONTROLLER_CODE                               0x0B000000u
-#define NE_CMD_REMOTE_CONTROLLER_START_TEST                         0X00100000u
-#define NE_CMD_REMOTE_CONTROLLER_STOP_TEST                          0X00100001u
+#define NE_CMD_REMOTE_CONTROLLER_START_TEST                         0x00100000u
+#define NE_CMD_REMOTE_CONTROLLER_STOP_TEST                          0x00100001u
 
 #ifdef __cplusplus
 }

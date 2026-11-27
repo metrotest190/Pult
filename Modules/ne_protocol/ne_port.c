@@ -120,8 +120,11 @@ static ne_packet_handler_t pkt_handler;
 
 /* Буферы */
 static uint8_t tx_buf[NE_PORT_TX_BUF_SIZE];
-static volatile uint16_t tx_len;
-static volatile uint8_t  tx_busy;
+static volatile uint8_t tx_busy;
+
+/* Префикс кадра: эталон (DataExchangeThread::SendExt) пишет 0xFF 0xFF
+   перед каждым пакетом — повторяем, чтобы линия вела себя так же. */
+#define NE_PORT_TX_PREAMBLE_LEN  2u
 
 /* Накопительный буфер приёма (не пересекается с TX).
    Пакет приходит по одному байту и может не собраться за один вызов
@@ -140,7 +143,6 @@ void ne_port_init(UART_HandleTypeDef *u, ne_packet_handler_t h)
 
     ring_reset();
     rx_acc_len = 0U;
-    tx_len = 0U;
     tx_busy = 0U;
     rx_overflow_count = 0U;
     tx_error_count = 0U;
@@ -251,10 +253,6 @@ void ne_port_poll(void)
     }
 }
 
-/* Префикс кадра: эталон (DataExchangeThread::SendExt) пишет 0xFF 0xFF
-   перед каждым пакетом — повторяем, чтобы линия вела себя так же. */
-#define NE_PORT_TX_PREAMBLE_LEN  2u
-
 int ne_port_send(ne_cmd_t cmd, const uint8_t *data, uint16_t data_len)
 {
     if (tx_busy) {
@@ -272,39 +270,15 @@ int ne_port_send(ne_cmd_t cmd, const uint8_t *data, uint16_t data_len)
     }
 
     len += (int)NE_PORT_TX_PREAMBLE_LEN;
-    tx_len = (uint16_t)len;
     tx_busy = 1U;
 
     if (HAL_UART_Transmit_IT(ne_uart, tx_buf, (uint16_t)len) != HAL_OK) {
         tx_busy = 0U;
-        tx_len = 0U;
         tx_error_count++;
         return NE_ERR_NO_SPACE;
     }
 
     return len;
-}
-
-int ne_port_send_raw(const uint8_t *buf, uint16_t len)
-{
-    if (tx_busy || len == 0U || len > sizeof(tx_buf)) {
-        return NE_ERR_NO_SPACE;
-    }
-
-    if (buf != tx_buf) {
-        memcpy(tx_buf, buf, len);
-    }
-    tx_len = len;
-    tx_busy = 1U;
-
-    if (HAL_UART_Transmit_IT(ne_uart, tx_buf, len) != HAL_OK) {
-        tx_busy = 0U;
-        tx_len = 0U;
-        tx_error_count++;
-        return NE_ERR_NO_SPACE;
-    }
-
-    return (int)len;
 }
 
 static uint32_t counter_get(const volatile uint32_t *counter)
@@ -347,7 +321,6 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
     if ((ne_uart != NULL) && (huart->Instance == ne_uart->Instance)) {
         tx_busy = 0U;
-        tx_len = 0U;
     } else if (huart->Instance == TJC_UART_INS) {
         tjc_uart_tx_complete_isr();
     }

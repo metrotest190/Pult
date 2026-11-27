@@ -31,9 +31,9 @@ typedef void (*ne_packet_handler_t)(const ne_packet_t *pkt);
 #define NE_PORT_RX_RING_SIZE   512u
 #endif
 
-/* Размер буфера отправки (максимальный пакет). */
+/* Размер буфера отправки (максимальный пакет + префикс 0xFF 0xFF). */
 #ifndef NE_PORT_TX_BUF_SIZE
-#define NE_PORT_TX_BUF_SIZE    (NE_MAX_DATA_LEN + NE_MIN_PACKET_SIZE)
+#define NE_PORT_TX_BUF_SIZE    (NE_MAX_DATA_LEN + NE_MIN_PACKET_SIZE + 2u)
 #endif
 
 /**
@@ -65,11 +65,6 @@ void ne_port_poll(void);
  * @return длина отправленного пакета или отрицательный ne_status_t.
  */
 int ne_port_send(ne_cmd_t cmd, const uint8_t *data, uint16_t data_len);
-
-/**
- * @brief Отправить уже собранный буфер (для ответов).
- */
-int ne_port_send_raw(const uint8_t *buf, uint16_t len);
 
 /* ------------------------------------------------------------------ */
 /*  Диагностика                                                        */

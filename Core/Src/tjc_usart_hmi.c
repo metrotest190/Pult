@@ -43,11 +43,6 @@ static uint8_t *tjc_active_buf = tjc_tx_buf_a;
 static volatile uint16_t tjc_tx_len;
 static volatile uint8_t  tjc_tx_busy;
 static volatile uint8_t  tjc_tx_overflow;
-volatile uint32_t tjc_tx_error_count;
-
-/* Диагностика переполнения TJC RX ring buffer. */
-static volatile uint8_t  tjc_ring_overflow_flag;
-volatile uint32_t tjc_ring_overflow_count;
 
 typedef struct
 {
@@ -108,7 +103,6 @@ void uart_send_char(char ch)
             tjc_active_buf[tjc_tx_len++] = (uint8_t)ch;
         } else {
             tjc_tx_overflow = 1U;
-            tjc_tx_error_count++;
         }
     }
 
@@ -150,7 +144,6 @@ uint8_t tjc_flush_tx(void)
     }
 
     tjc_tx_len = 0U;
-    tjc_tx_error_count++;
     irq_restore(primask);
     return 0U;
 }
@@ -227,8 +220,6 @@ void initRingBuffer(void)
     ringBuffer.Head = 0U;
     ringBuffer.Tail = 0U;
     ringBuffer.Length = 0U;
-    tjc_ring_overflow_flag = 0U;
-    tjc_ring_overflow_count = 0U;
     irq_restore(primask);
 }
 
@@ -240,11 +231,6 @@ void write1ByteToRingBuffer(uint8_t data)
         ringBuffer.Ring_data[ringBuffer.Tail] = data;
         ringBuffer.Tail = (uint16_t)((ringBuffer.Tail + 1U) % RINGBUFFER_LEN);
         ringBuffer.Length++;
-    } else {
-        tjc_ring_overflow_flag = 1U;
-        if (tjc_ring_overflow_count < 0xFFFFFFFFU) {
-            tjc_ring_overflow_count++;
-        }
     }
 
     irq_restore(primask);
@@ -312,6 +298,5 @@ void tjc_uart_error_isr(void)
        не придёт — разрешаем повтор из очереди. */
     if ((tjc_tx_busy != 0U) && (TJC_UART.gState == HAL_UART_STATE_READY)) {
         tjc_tx_busy = 0U;
-        tjc_tx_error_count++;
     }
 }
