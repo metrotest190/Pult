@@ -22,6 +22,9 @@ CRC32 — стандартный (zlib), считается по заголов�
     python -X utf8 tools/ne_send.py -p COM5 --read get-pos --bad-version
     python -X utf8 tools/ne_send.py -p COM5 --read get-pos --truncate 8
 
+GET-запросы повторяются при таймауте (по умолчанию 3 попытки, --retries N):
+потеря ответа на линии не роняет прогон.
+
 Ключевые события в Svix (нужен SVIX_API_KEY, см. tools/svix_webhooks.py):
     python -X utf8 tools/ne_send.py -p COM13 --read get-pos --webhook
 """
@@ -155,6 +158,9 @@ def main():
                     help="ожидание ответа, с (по умолчанию 1.0)")
     ap.add_argument("--repeat", type=int, default=1,
                     help="отправить пакет N раз (для set-*)")
+    ap.add_argument("--retries", type=int, metavar="N",
+                    help="попыток при таймауте (по умолчанию 3 для get-*, "
+                         "1 для set-*)")
     ap.add_argument("--split", type=float, metavar="MS",
                     help="слать по одному байту с паузой MS мс "
                          "(проверка склейки пакета через границы опроса)")
@@ -190,6 +196,14 @@ def main():
     else:
         print("tx: %s" % pkt.hex(" ").upper())
 
+    # Повтор по таймауту: потерянный ответ GET не должен ронять прогон.
+    if args.retries is None:
+        tries = 3 if (args.command in GET_FLOAT
+                      or args.command == "get-hw") else 1
+    else:
+        tries = args.retries
+    tries = max(1, tries)
+
     if args.hex:
         return
     if not args.port:
@@ -201,35 +215,39 @@ def main():
         sys.exit("нет pyserial: python -m pip install pyserial")
 
     with serial.Serial(args.port, args.baud, timeout=0.05) as port:
-        for _ in range(max(1, args.repeat)):
-            if args.split is not None:
-                for b in pkt:
-                    port.write(bytes([b]))
+        for attempt in range(1, tries + 1):
+            if attempt > 1:
+                print("повтор %d/%d (ответа не было за %.1f с)"
+                      % (attempt, tries, args.timeout))
+            for _ in range(max(1, args.repeat)):
+                if args.split is not None:
+                    for b in pkt:
+                        port.write(bytes([b]))
+                        port.flush()
+                        time.sleep(args.split / 1000.0)
+                else:
+                    port.write(pkt)
                     port.flush()
-                    time.sleep(args.split / 1000.0)
-            else:
-                port.write(pkt)
-                port.flush()
-        if not args.read:
-            return
-
-        deadline = time.time() + args.timeout
-        buf = b""
-        while time.time() < deadline:
-            buf += port.read(port.in_waiting or 1)
-            got = parse(buf)
-            if got:
-                print("rx: %s" % describe(*got))
-                if sender is not None:
-                    webhook_response(sender, args.command, got[0], got[1],
-                                     args.port)
+            if not args.read:
                 return
+
+            deadline = time.time() + args.timeout
+            buf = b""
+            while time.time() < deadline:
+                buf += port.read(port.in_waiting or 1)
+                got = parse(buf)
+                if got:
+                    print("rx: %s" % describe(*got))
+                    if sender is not None:
+                        webhook_response(sender, args.command, got[0], got[1],
+                                         args.port)
+                    return
         if sender is not None:
             sender.send("pult.link.timeout", {
                 "command": args.command, "port": args.port,
                 "timeout_s": args.timeout,
             })
-        sys.exit("ответа нет за %.1f с" % args.timeout)
+        sys.exit("ответа нет: %d попыток по %.1f с" % (tries, args.timeout))
 
 
 if __name__ == "__main__":

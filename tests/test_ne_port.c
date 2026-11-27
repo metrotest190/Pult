@@ -352,6 +352,36 @@ static void test_send_path(void)
     CHECK(ne_port_send(NE_CMD_GET_HW_CMD, payload, 4) > 0);
 }
 
+/* Максимальный payload 185 байт должен уходить целиком. Раньше TX-буфер
+   не учитывал префикс 0xFF 0xFF и ne_port_send() возвращал NE_ERR_NO_SPACE. */
+static void test_send_max_payload(void)
+{
+    uint8_t expected[NE_PORT_TX_BUF_SIZE];
+    uint8_t data[NE_MAX_DATA_LEN + 1u];
+    int len;
+
+    reset_transport();
+    for (uint16_t i = 0U; i < NE_MAX_DATA_LEN; i++) {
+        data[i] = (uint8_t)((i * 7u) + 3u);
+    }
+    len = ne_build_packet(expected, sizeof(expected), NE_CMD_SET_MACHINE_PARAMS,
+                          data, NE_MAX_DATA_LEN);
+    CHECK_EQ(len, (int)(NE_MIN_PACKET_SIZE + NE_MAX_DATA_LEN));
+
+    /* Больше максимального payload — отказ по размеру. */
+    CHECK_EQ(ne_port_send(NE_CMD_SET_MACHINE_PARAMS, data,
+                          NE_MAX_DATA_LEN + 1u), NE_ERR_TOO_BIG);
+
+    CHECK_EQ(ne_port_send(NE_CMD_SET_MACHINE_PARAMS, data, NE_MAX_DATA_LEN),
+             len + 2);
+    CHECK_EQ(stub_tx_len(), (uint16_t)(len + 2));
+    CHECK(memcmp(stub_tx() + 2, expected, (size_t)len) == 0);
+    CHECK(memcmp(stub_tx() + 2 + NE_HEAD_SIZE, data, NE_MAX_DATA_LEN) == 0);
+
+    stub_tx_complete();
+    CHECK(ne_port_send(NE_CMD_GET_MODE, NULL, 0) > 0);
+}
+
 int main(void)
 {
     test_byte_by_byte();
@@ -365,6 +395,7 @@ int main(void)
     test_frame_error_counter();
     test_rx_overflow_counter();
     test_send_path();
+    test_send_max_payload();
 
     if (failures != 0) {
         printf("\n%d из %d проверок провалено\n", failures, checks);
