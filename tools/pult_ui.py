@@ -72,7 +72,7 @@ CMD_POSITION_CAL_RESET = 0x02000018
 CMD_SET_CONST_DISPLACEMENT_MODE = 0x0000100E
 
 # Настройки движения из src/main.cpp эталона (settings_vals).
-SPEED = 4.0                 # speed, мм/с
+SPEED = 10.0                # speed, мм/с
 SPEED_DIVISOR = 2.0         # speed_divisor: во сколько раз медленнее ход кнопкой
 PISTON_DIRECTION = 1        # piston_direction
 MAIN_PISTON_DIRECTION = 1   # main_piston_direction; в эталоне по умолчанию 0 —
