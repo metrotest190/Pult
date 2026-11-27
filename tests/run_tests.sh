@@ -52,3 +52,10 @@ compile_and_run test_ne_port \
   "$ROOT/tests/stubs/hal_stub.c" \
   "$ROOT/Modules/ne_protocol/ne_port.c" \
   "$ROOT/Modules/ne_protocol/ne_protocol.c"
+
+# Инструмент отправки: повтор GET на поддельном COM-порте (нужен Python).
+if command -v python >/dev/null 2>&1; then
+  python -X utf8 "$ROOT/tests/test_ne_send.py" || exit 1
+else
+  echo "SKIP: test_ne_send.py — нет python" >&2
+fi
