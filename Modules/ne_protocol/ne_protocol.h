@@ -34,16 +34,17 @@ extern "C" {
 #define NE_START_WORD              0xA55Au
 
 #define NE_PROTO_VERSION_1         0x0001u
+#define NE_PROTO_VERSION_1_1       0x0002u  /* как DATA_EXCHANGE_PROTOCOL_VERSION_1_1 */
 #define NE_PROTO_VERSION_CURRENT   NE_PROTO_VERSION_1
 
 #define NE_HEAD_SIZE               10u  /* start(2)+ver(2)+cmd(4)+len(2) */
 #define NE_CRC_SIZE                4u
 #define NE_MIN_PACKET_SIZE         (NE_HEAD_SIZE + NE_CRC_SIZE)
 
-/* Максимальный размер данных в одном пакете. Ограничен буфером
-   приёмника и требованиями задачи; при необходимости увеличить. */
+/* Максимальный размер данных в одном пакете. Как в pultwithgit:
+   буфер приёма 200 байт минус заголовок и CRC (200 - 15 = 185). */
 #ifndef NE_MAX_DATA_LEN
-#define NE_MAX_DATA_LEN            128u
+#define NE_MAX_DATA_LEN            185u
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -88,6 +89,16 @@ uint32_t ne_crc32(const uint8_t *buf, size_t len);
  */
 int ne_build_packet(uint8_t *out, size_t out_size, ne_cmd_t cmd,
                     const uint8_t *data, uint16_t data_len);
+
+/**
+ * @brief Собрать пакет с заданной версией протокола.
+ *
+ * Эталон (pultwithgit) отвечает версией своей настройки; пульт отвечает
+ * версией принятого запроса — обе версии 0x0001 и 0x0002 имеют
+ * одинаковый формат кадра.
+ */
+int ne_build_packet_ver(uint8_t *out, size_t out_size, uint16_t version,
+                        ne_cmd_t cmd, const uint8_t *data, uint16_t data_len);
 
 /* ------------------------------------------------------------------ */
 /*  Разбор пакета                                                      */

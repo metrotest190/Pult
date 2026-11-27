@@ -146,8 +146,6 @@ static volatile FloatUnion_t holdingFloat1;
 static volatile FloatUnion_t holdingFloat2;
 static volatile FloatUnion_t holdingFloat3;
 
-static volatile uint16_t display_value = 0;
-
 /* === Фиксация результата испытания: L и D в момент максимума силы ===
    Каналы (см. tools/modbus_debug/README.md):
      0x1000-01 (holdingFloat0) = перемещение L
@@ -466,10 +464,7 @@ void SwitchTechnology_Logic(void) {
 
             {
                 char num_str[6];
-                int display_val;
-                if (encoder_btn_pressed) display_val = encoder_value;
-                else display_val = (int)display_value;
-                intToStr(display_val, num_str);
+                intToStr(encoder_btn_pressed ? (int)encoder_value : 0, num_str);
                 tjc_send_txt("t9", "txt", num_str);
             }
 
@@ -966,9 +961,8 @@ static void MX_GPIO_Init(void)
      0x1002-03  F (holdingFloat1)  -> NE_CMD_SET_TEST_SIGNAL_STRAIN_VALUE
      0x1004-05  D (holdingFloat2)  -> NE_CMD_SET_TEST_SIGNAL_DEFORMATION_VALUE
      0x4002     быстрая команда    -> NE_CMD_SET_HW_CMD
-     0x3000-07  статус TJC и пик F/L/D -> NE_CMD_GET_DIAG
-     0x4000-02  кнопки/энкодер/быстрая команда -> NE_CMD_GET_INPUTS
-     0x2000     значение на дисплее -> NE_CMD_SET_DISPLAY_VALUE
+   Обслуживаются только команды, которые есть в Commands.h эталона
+   (pultwithgit): SET/GET_TEST_SIGNAL_* и SET/GET_HW_CMD.
    Формат данных: float — 4 байта IEEE 754 big-endian, HW cmd — 2 байта
    int16 big-endian. GET-команда возвращает текущее значение тем же кодом
    команды; незнакомые команды игнорируются. */
@@ -1053,54 +1047,6 @@ static void NeOnPacket(const ne_packet_t *pkt)
 
         ne_put_u16(payload, (uint16_t)fast_cmd_value);
         (void)ne_port_send(pkt->cmd, payload, (uint16_t)sizeof(payload));
-        break;
-    }
-
-    case NE_CMD_GET_DIAG: {
-        /* 0x3000-07: статус TJC, признак фиксации и пик F/L/D
-           в том же порядке полей, что и старые Modbus-регистры, затем счётчики приёма (32 байта). */
-        uint8_t payload[32];
-
-        ne_put_u16(payload + 0, tjc_diag_status());
-        ne_put_u16(payload + 2, (uint16_t)((f_peak_locked != 0U) ? 1U : 0U));
-        ne_put_f32(payload + 4, SanitiseFloat(f_peak_value));
-        ne_put_f32(payload + 8, SanitiseFloat(f_peak_l_value));
-        ne_put_f32(payload + 12, SanitiseFloat(f_peak_d_value));
-        ne_put_u32(payload + 16, ne_port_crc_error_count());
-        ne_put_u32(payload + 20, ne_port_rx_overflow_count());
-        ne_put_u32(payload + 24, ne_port_rx_timeout_count());
-        ne_put_u32(payload + 28, ne_port_frame_error_count());
-        (void)ne_port_send(pkt->cmd, payload, (uint16_t)sizeof(payload));
-        break;
-    }
-
-    case NE_CMD_GET_INPUTS: {
-        /* 0x4000-02: органы управления, 1 = нажато (как в старой карте,
-           без антидребезга). 10 байт: A, B, энкодер, HW cmd, флаги. */
-        uint8_t payload[10];
-        const uint16_t flags =
-            (uint16_t)((fast_btn_pressed != 0U ? 0x0001U : 0U) |
-                       (encoder_btn_pressed != 0U ? 0x0002U : 0U));
-
-        ne_put_u16(payload + 0,
-                   (uint16_t)((~input_buffer_A[0]) & PORT_A_INPUT_MASK));
-        ne_put_u16(payload + 2,
-                   (uint16_t)((~input_buffer_B[0]) & PORT_B_BUTTON_MASK));
-        ne_put_u16(payload + 4, (uint16_t)encoder_value);
-        ne_put_u16(payload + 6, (uint16_t)fast_cmd_value);
-        ne_put_u16(payload + 8, flags);
-        (void)ne_port_send(pkt->cmd, payload, (uint16_t)sizeof(payload));
-        break;
-    }
-
-    case NE_CMD_SET_DISPLAY_VALUE: {
-        /* 0x2000: значение на экране, допустимо 0…30 (как раньше). */
-        if ((pkt->data != NULL) && (pkt->data_len == NE_WORD_LEN)) {
-            const uint16_t value = ne_get_u16(pkt->data);
-            if (value <= 30U) {
-                display_value = value;
-            }
-        }
         break;
     }
 

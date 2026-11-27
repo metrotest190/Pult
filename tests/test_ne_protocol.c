@@ -134,12 +134,12 @@ static void test_resync_after_garbage(void)
     memcpy(buf + 3, a5_only, sizeof(a5_only));       /* мусор с одиночным 0xA5 */
     len = ne_build_packet(buf + sizeof(junk) + sizeof(a5_only),
                           sizeof(buf) - sizeof(junk) - sizeof(a5_only),
-                          NE_CMD_GET_DIAG, NULL, 0);
+                          NE_CMD_GET_MODE, NULL, 0);
     CHECK(len > 0);
 
     const size_t total = sizeof(junk) + sizeof(a5_only) + (size_t)len;
     CHECK_EQ(ne_parse_packet(buf, total, &pkt, &consumed), NE_OK);
-    CHECK_EQ(pkt.cmd, NE_CMD_GET_DIAG);
+    CHECK_EQ(pkt.cmd, NE_CMD_GET_MODE);
     CHECK_EQ(consumed, total);
     CHECK_EQ(ne_find_start(buf, total), (int)sizeof(junk) + (int)sizeof(a5_only));
 }
@@ -150,22 +150,30 @@ static void test_rejects(void)
     uint8_t buf[256];
     ne_packet_t pkt;
     size_t consumed = 0;
-    int len = ne_build_packet(buf, sizeof(buf), NE_CMD_GET_DIAG, NULL, 0);
+    int len = ne_build_packet(buf, sizeof(buf), NE_CMD_GET_MODE, NULL, 0);
     CHECK(len > 0);
 
     /* Испорченный CRC. */
     buf[len - 1] ^= 0xFFu;
     CHECK_EQ(ne_parse_packet(buf, (size_t)len, &pkt, &consumed), NE_ERR_CRC);
 
-    /* Чужая версия — но с верным CRC, иначе тест поймает не ту ошибку. */
-    len = ne_build_packet(buf, sizeof(buf), NE_CMD_GET_DIAG, NULL, 0);
-    ne_put_u16(buf + 2, NE_PROTO_VERSION_1 + 1u);
+    /* Версия 0 — единственная, которую отбрасывает эталон
+       (pultwithgit::findStartWord); версии 1 и 2 имеют общий формат. */
+    len = ne_build_packet(buf, sizeof(buf), NE_CMD_GET_MODE, NULL, 0);
+    ne_put_u16(buf + 2, 0u);
     ne_put_u32(buf + len - 4, ne_crc32(buf, (size_t)len - 4));
     CHECK_EQ(ne_parse_packet(buf, (size_t)len, &pkt, &consumed),
              NE_ERR_VERSION);
 
+    /* Версия 0x0002 (1.1) — валидный кадр того же формата. */
+    len = ne_build_packet(buf, sizeof(buf), NE_CMD_GET_MODE, NULL, 0);
+    ne_put_u16(buf + 2, NE_PROTO_VERSION_1_1);
+    ne_put_u32(buf + len - 4, ne_crc32(buf, (size_t)len - 4));
+    CHECK_EQ(ne_parse_packet(buf, (size_t)len, &pkt, &consumed), NE_OK);
+    CHECK_EQ(pkt.version, NE_PROTO_VERSION_1_1);
+
     /* data_len больше NE_MAX_DATA_LEN. */
-    len = ne_build_packet(buf, sizeof(buf), NE_CMD_GET_DIAG, NULL, 0);
+    len = ne_build_packet(buf, sizeof(buf), NE_CMD_GET_MODE, NULL, 0);
     ne_put_u16(buf + 8, NE_MAX_DATA_LEN + 1u);
     CHECK_EQ(ne_parse_packet(buf, (size_t)len, &pkt, &consumed),
              NE_ERR_TOO_BIG);
@@ -206,7 +214,7 @@ static void test_two_packets(void)
     uint8_t buf[256];
     ne_packet_t pkt;
     size_t consumed = 0;
-    int len1 = ne_build_packet(buf, sizeof(buf), NE_CMD_GET_DIAG, NULL, 0);
+    int len1 = ne_build_packet(buf, sizeof(buf), NE_CMD_GET_MODE, NULL, 0);
     int len2 = ne_build_packet(buf + len1, sizeof(buf) - (size_t)len1,
                                NE_CMD_GET_MODE, NULL, 0);
 
@@ -214,7 +222,7 @@ static void test_two_packets(void)
     CHECK(len2 > 0);
 
     CHECK_EQ(ne_parse_packet(buf, (size_t)(len1 + len2), &pkt, &consumed), NE_OK);
-    CHECK_EQ(pkt.cmd, NE_CMD_GET_DIAG);
+    CHECK_EQ(pkt.cmd, NE_CMD_GET_MODE);
     CHECK_EQ(consumed, (size_t)len1);
 
     CHECK_EQ(ne_parse_packet(buf + consumed, (size_t)len2, &pkt, &consumed),
@@ -222,7 +230,7 @@ static void test_two_packets(void)
     CHECK_EQ(pkt.cmd, NE_CMD_GET_MODE);
 }
 
-/* Максимальный payload 128 байт должен проходить без обрезки. */
+/* Максимальный payload NE_MAX_DATA_LEN должен проходить без обрезки. */
 static void test_max_payload(void)
 {
     uint8_t buf[256];

@@ -161,8 +161,8 @@ double ne_get_f64(const uint8_t *p)
 /*  Сборка пакета                                                        */
 /* ------------------------------------------------------------------ */
 
-int ne_build_packet(uint8_t *out, size_t out_size, ne_cmd_t cmd,
-                    const uint8_t *data, uint16_t data_len)
+int ne_build_packet_ver(uint8_t *out, size_t out_size, uint16_t version,
+                        ne_cmd_t cmd, const uint8_t *data, uint16_t data_len)
 {
     if (data_len > NE_MAX_DATA_LEN)
         return NE_ERR_TOO_BIG;
@@ -173,7 +173,7 @@ int ne_build_packet(uint8_t *out, size_t out_size, ne_cmd_t cmd,
 
     /* Заголовок */
     ne_put_u16(out + 0, NE_START_WORD);
-    ne_put_u16(out + 2, NE_PROTO_VERSION_CURRENT);
+    ne_put_u16(out + 2, version);
     ne_put_u32(out + 4, cmd);
     ne_put_u16(out + 8, data_len);
 
@@ -187,6 +187,13 @@ int ne_build_packet(uint8_t *out, size_t out_size, ne_cmd_t cmd,
     ne_put_u32(out + NE_HEAD_SIZE + data_len, crc);
 
     return (int)pkt_size;
+}
+
+int ne_build_packet(uint8_t *out, size_t out_size, ne_cmd_t cmd,
+                    const uint8_t *data, uint16_t data_len)
+{
+    return ne_build_packet_ver(out, out_size, NE_PROTO_VERSION_CURRENT,
+                               cmd, data, data_len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -219,9 +226,10 @@ int ne_parse_packet(const uint8_t *buf, size_t len,
 
     const uint8_t *p = buf + offset;
 
-    /* Проверить версию */
+    /* Проверить версию. Эталон (pultwithgit::findStartWord) отбрасывает
+       только версию 0: кадры 0x0001 и 0x0002 имеют один и тот же формат. */
     uint16_t ver = ne_get_u16(p + 2);
-    if (ver != NE_PROTO_VERSION_1)
+    if (ver == 0u)
         return NE_ERR_VERSION;
 
     /* Прочитать команду и длину */

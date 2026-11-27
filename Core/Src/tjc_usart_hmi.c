@@ -160,26 +160,6 @@ uint8_t tjc_tx_is_busy(void)
     return tjc_tx_busy;
 }
 
-uint16_t tjc_diag_status(void)
-{
-    uint16_t status = 0U;
-    if (tjc_tx_busy != 0U) {
-        status |= 0x0001U;
-    }
-    if (tjc_tx_overflow != 0U) {
-        status |= 0x0002U;
-    }
-    if (tjc_ring_overflow_flag != 0U) {
-        status |= 0x0004U;
-    }
-    if (tjc_tx_error_count > 255U) {
-        status |= 0xFF00U;
-    } else {
-        status |= (uint16_t)((tjc_tx_error_count & 0xFFU) << 8);
-    }
-    return status;
-}
-
 void tjc_discard_pending_tx(void)
 {
     const uint32_t primask = irq_save_disable();

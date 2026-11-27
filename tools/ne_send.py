@@ -16,11 +16,14 @@ CRC32 — стандартный (zlib), считается по заголов�
 
 Проверка приёма пульта (ожидается: мусор/битые кадры — молчание,
 порча с --garbage — ответ, разбор после ресинхронизации):
-    python -X utf8 tools/ne_send.py -p COM5 --read get-diag --split 2
-    python -X utf8 tools/ne_send.py -p COM5 --read get-diag --garbage 8
-    python -X utf8 tools/ne_send.py -p COM5 --read get-diag --corrupt-crc
-    python -X utf8 tools/ne_send.py -p COM5 --read get-diag --bad-version
-    python -X utf8 tools/ne_send.py -p COM5 --read get-diag --truncate 8
+    python -X utf8 tools/ne_send.py -p COM5 --read get-pos --split 2
+    python -X utf8 tools/ne_send.py -p COM5 --read get-pos --garbage 8
+    python -X utf8 tools/ne_send.py -p COM5 --read get-pos --corrupt-crc
+    python -X utf8 tools/ne_send.py -p COM5 --read get-pos --bad-version
+    python -X utf8 tools/ne_send.py -p COM5 --read get-pos --truncate 8
+
+Ключевые события в Svix (нужен SVIX_API_KEY, см. tools/svix_webhooks.py):
+    python -X utf8 tools/ne_send.py -p COM13 --read get-pos --webhook
 """
 import argparse
 import struct
@@ -30,7 +33,7 @@ import zlib
 
 START_WORD = 0xA55A
 VERSION = 0x0001
-MAX_DATA = 128
+MAX_DATA = 185
 
 CMD = {
     "set-pos":    0x00000049,
@@ -41,9 +44,6 @@ CMD = {
     "get-strain": 0x0100004A,
     "get-deform": 0x0100009F,
     "get-hw":     0x01000046,
-    "get-diag":   0x04020000,
-    "get-inputs": 0x04020001,
-    "set-display": 0x04020002,
 }
 SET_FLOAT = ("set-pos", "set-strain", "set-deform")
 GET_FLOAT = ("get-pos", "get-strain", "get-deform")
@@ -68,7 +68,7 @@ def parse(buf):
         if len(chunk) < 10:
             return None
         ver, cmd, ln = struct.unpack(">HIH", chunk[2:10])
-        if ver != VERSION or ln > MAX_DATA:
+        if ver not in (1, 2) or ln > MAX_DATA:
             i += 1
             continue
         total = 10 + ln + 4
@@ -92,13 +92,6 @@ def payload(command, value):
         if value is None:
             sys.exit("set-hw: нужно целое значение")
         return struct.pack(">h", int(value))
-    if command == "set-display":
-        if value is None:
-            sys.exit("set-display: нужно целое значение")
-        number = int(value)
-        if not 0 <= number <= 30:
-            sys.exit("set-display: допустимо 0…30, пульт проигнорирует %d" % number)
-        return struct.pack(">H", number)
     if value is not None:
         sys.exit("%s: значение не нужно" % command)
     return b""
@@ -112,30 +105,6 @@ def describe(cmd, data):
         return "%s -> %.4f" % (name, struct.unpack(">f", data)[0])
     if name == "get-hw" and len(data) == 2:
         return "%s -> %d" % (name, struct.unpack(">h", data)[0])
-    # 16/28/32 байта — разные поколения счётчиков приёма
-    if name == "get-diag" and len(data) in (16, 28, 32):
-        status, locked, force, l, d = struct.unpack(">HHfff", data[:16])
-        flags = [flag for bit, flag in ((0x01, "tx_busy"), (0x02, "tx_overflow"),
-                                        (0x04, "rx_overflow")) if status & bit]
-        if status >> 8:
-            flags.append("tx_errors=%d" % (status >> 8))
-        text = ("%s -> tjc=0x%04X (%s), locked=%d, F=%.4f, L=%.4f, D=%.4f"
-                % (name, status, ", ".join(flags) or "ok", locked, force, l, d))
-        if len(data) >= 28:
-            text += (", crc_err=%d, rx_overflow=%d, rx_timeout=%d"
-                     % struct.unpack(">III", data[16:28]))
-        else:
-            text += ", no counters (old firmware)"
-        if len(data) == 32:
-            text += ", frame_err=%d" % struct.unpack(">I", data[28:32])[0]
-        return text
-    if name == "get-inputs" and len(data) == 10:
-        buttons_a, buttons_b, encoder, hw_cmd, flags = struct.unpack(">HHhhH", data)
-        pressed = [flag for bit, flag in ((0x0001, "fast_btn"), (0x0002, "enc_btn"))
-                   if flags & bit]
-        return ("%s -> A=0x%04X B=0x%04X enc=%d hw=%d (%s)"
-                % (name, buttons_a, buttons_b, encoder, hw_cmd,
-                   ", ".join(pressed) or "none"))
     return "%s, data=%s" % (name, data.hex(" ").upper())
 
 
@@ -158,6 +127,17 @@ def corrupt(pkt, bad_version=False, bad_crc=False, garbage=0, truncate=None):
         pattern = bytes((0x11, 0x22, 0x33, 0x44, 0x5A, 0x00, 0x7E, 0xA4))
         out = (pattern * (garbage // len(pattern) + 1))[:garbage] + out
     return out
+
+
+def webhook_response(sender, name, cmd, data, port):
+    """Увести ответ пульта в Svix (--webhook)."""
+    sender.send("pult.response", {
+        "command": name,
+        "cmd": "0x%08X" % cmd,
+        "port": port,
+        "data_hex": data.hex(" ").upper(),
+        "text": describe(cmd, data),
+    })
 
 
 def main():
@@ -186,7 +166,19 @@ def main():
                     help="испортить CRC (пульт должен молчать)")
     ap.add_argument("--bad-version", action="store_true",
                     help="версия 0x0002 с верным CRC (пульт должен молчать)")
+    ap.add_argument("--webhook", action="store_true",
+                    help="отправить ответ и таймаут в Svix (нужен SVIX_API_KEY)")
     args = ap.parse_args()
+
+    sender = None
+    if args.webhook:
+        try:
+            from svix_webhooks import WebhookSender
+        except ImportError:
+            sys.exit("нет svix: python -m pip install svix")
+        sender = WebhookSender.from_env()
+        if sender is None:
+            sys.exit("SVIX_API_KEY не задан в окружении — вебхуки выключены")
 
     cmd = CMD[args.command]
     pkt = build(cmd, payload(args.command, args.value))
@@ -228,7 +220,15 @@ def main():
             got = parse(buf)
             if got:
                 print("rx: %s" % describe(*got))
+                if sender is not None:
+                    webhook_response(sender, args.command, got[0], got[1],
+                                     args.port)
                 return
+        if sender is not None:
+            sender.send("pult.link.timeout", {
+                "command": args.command, "port": args.port,
+                "timeout_s": args.timeout,
+            })
         sys.exit("ответа нет за %.1f с" % args.timeout)
 
 

@@ -85,13 +85,13 @@ static void test_byte_by_byte(void)
     int len;
 
     reset_transport();
-    len = ne_build_packet(frame, sizeof(frame), NE_CMD_GET_DIAG, NULL, 0);
+    len = ne_build_packet(frame, sizeof(frame), NE_CMD_GET_MODE, NULL, 0);
     CHECK(len > 0);
 
     feed_poll_each(frame, (size_t)len);
 
     CHECK_EQ(rx_calls, 1);
-    CHECK_EQ(rx_cmd[0], NE_CMD_GET_DIAG);
+    CHECK_EQ(rx_cmd[0], NE_CMD_GET_MODE);
 }
 
 /* Два кадра в потоке, разорванные на куски, — два вызова обработчика. */
@@ -149,7 +149,7 @@ static void test_bad_crc_then_valid(void)
     int len_good;
 
     reset_transport();
-    len_bad = ne_build_packet(bad, sizeof(bad), NE_CMD_GET_DIAG, NULL, 0);
+    len_bad = ne_build_packet(bad, sizeof(bad), NE_CMD_GET_MODE, NULL, 0);
     len_good = ne_build_packet(good, sizeof(good), NE_CMD_GET_HW_CMD, NULL, 0);
     CHECK(len_bad > 0);
     CHECK(len_good > 0);
@@ -172,7 +172,7 @@ static void test_truncated_then_valid(void)
     int len_good;
 
     reset_transport();
-    len_cut = ne_build_packet(cut, sizeof(cut), NE_CMD_GET_DIAG, NULL, 0);
+    len_cut = ne_build_packet(cut, sizeof(cut), NE_CMD_GET_MODE, NULL, 0);
     len_good = ne_build_packet(good, sizeof(good), NE_CMD_GET_MODE, NULL, 0);
     CHECK(len_cut > 0);
     CHECK(len_good > 0);
@@ -199,11 +199,11 @@ static void test_stuck_fragment_times_out(void)
     memset(data, 0x5A, sizeof(data));
     len_cut = ne_build_packet(cut, sizeof(cut), NE_CMD_SET_MACHINE_PARAMS,
                               data, NE_MAX_DATA_LEN);
-    len_good = ne_build_packet(good, sizeof(good), NE_CMD_GET_DIAG, NULL, 0);
+    len_good = ne_build_packet(good, sizeof(good), NE_CMD_GET_MODE, NULL, 0);
     CHECK(len_cut == (int)(NE_MIN_PACKET_SIZE + NE_MAX_DATA_LEN));
     CHECK(len_good > 0);
 
-    feed_poll_each(cut, NE_HEAD_SIZE);        /* только заголовок, data_len = 128 */
+    feed_poll_each(cut, NE_HEAD_SIZE);        /* только заголовок, data_len = NE_MAX_DATA_LEN */
     CHECK_EQ(rx_calls, 0);
 
     /* Валидный кадр сразу за огрызком: разбор ждёт оставшиеся 132 байта. */
@@ -219,7 +219,7 @@ static void test_stuck_fragment_times_out(void)
     /* Повторённый запрос после сброса проходит без проблем. */
     feed_poll_each(good, (size_t)len_good);
     CHECK_EQ(rx_calls, 1);
-    CHECK_EQ(rx_cmd[0], NE_CMD_GET_DIAG);
+    CHECK_EQ(rx_cmd[0], NE_CMD_GET_MODE);
 }
 
 /* Разность тиков беззнаковая: переполнение HAL_GetTick не выглядит простым. */
@@ -237,7 +237,7 @@ static void test_stuck_fragment_across_tick_wrap(void)
     memset(data, 0x5A, sizeof(data));
     len_cut = ne_build_packet(cut, sizeof(cut), NE_CMD_SET_MACHINE_PARAMS,
                               data, NE_MAX_DATA_LEN);
-    len_good = ne_build_packet(good, sizeof(good), NE_CMD_GET_DIAG, NULL, 0);
+    len_good = ne_build_packet(good, sizeof(good), NE_CMD_GET_MODE, NULL, 0);
     CHECK(len_cut > 0);
     CHECK(len_good > 0);
 
@@ -266,7 +266,7 @@ static void test_crc_counter(void)
     int len_bad;
 
     reset_transport();
-    len_bad = ne_build_packet(bad, sizeof(bad), NE_CMD_GET_DIAG, NULL, 0);
+    len_bad = ne_build_packet(bad, sizeof(bad), NE_CMD_GET_MODE, NULL, 0);
     CHECK(len_bad > 0);
     bad[len_bad - 1] ^= 0xFFu;
 
@@ -285,11 +285,11 @@ static void test_frame_error_counter(void)
 
     reset_transport();
     crc_before = ne_port_crc_error_count();
-    len_bad = ne_build_packet(bad, sizeof(bad), NE_CMD_GET_DIAG, NULL, 0);
+    len_bad = ne_build_packet(bad, sizeof(bad), NE_CMD_GET_MODE, NULL, 0);
     CHECK(len_bad > 0);
     memcpy(huge, bad, (size_t)len_bad);
 
-    bad[3] = 0x02u;                       /* версия 0x0002 вместо 0x0001 */
+    bad[3] = 0x00u;                       /* версия 0 — единственная невалидная */
     feed_poll_each(bad, (size_t)len_bad);
     CHECK_EQ(ne_port_frame_error_count(), 1U);
 
@@ -297,7 +297,7 @@ static void test_frame_error_counter(void)
     stub_advance_ms(NE_PORT_RX_IDLE_TIMEOUT_MS + 1U);
     ne_port_poll();
 
-    huge[8] = 0xFFu;                      /* data_len = 0xFFFF > 128 */
+    huge[8] = 0xFFu;                      /* data_len = 0xFFFF > NE_MAX_DATA_LEN */
     huge[9] = 0xFFu;
     feed_poll_each(huge, (size_t)len_bad);
     CHECK_EQ(ne_port_frame_error_count(), 2U);
@@ -318,7 +318,7 @@ static void test_rx_overflow_counter(void)
     /* После опроса мусор выброшен, счётчик не мешает приёму кадра. */
     ne_port_poll();
     uint8_t frame[64];
-    int len = ne_build_packet(frame, sizeof(frame), NE_CMD_GET_DIAG, NULL, 0);
+    int len = ne_build_packet(frame, sizeof(frame), NE_CMD_GET_MODE, NULL, 0);
     CHECK(len > 0);
     feed_poll_each(frame, (size_t)len);
     CHECK_EQ(rx_calls, 1);
@@ -337,10 +337,13 @@ static void test_send_path(void)
                           NE_CMD_GET_TEST_SIGNAL_POSITION_VALUE, payload, 4);
     CHECK(len > 0);
 
+    /* Эталон шлёт перед пакетом два байта 0xFF — проверяем тот же префикс. */
     CHECK_EQ(ne_port_send(NE_CMD_GET_TEST_SIGNAL_POSITION_VALUE, payload, 4),
-             len);
-    CHECK_EQ(stub_tx_len(), (uint16_t)len);
-    CHECK(memcmp(stub_tx(), expected, (size_t)len) == 0);
+             len + 2);
+    CHECK_EQ(stub_tx_len(), (uint16_t)(len + 2));
+    CHECK_EQ(stub_tx()[0], 0xFFu);
+    CHECK_EQ(stub_tx()[1], 0xFFu);
+    CHECK(memcmp(stub_tx() + 2, expected, (size_t)len) == 0);
 
     /* Передатчик занят — второй ответ не ставится в очередь. */
     CHECK_EQ(ne_port_send(NE_CMD_GET_HW_CMD, payload, 4), NE_ERR_NO_SPACE);

@@ -129,6 +129,10 @@ static volatile uint8_t  tx_busy;
 static uint8_t  rx_acc[NE_PORT_RX_RING_SIZE];
 static uint16_t rx_acc_len;
 
+/* Версия, которой отвечаем: как в эталоне (pultwithgit) кадр 0x0002
+   имеет тот же формат, поэтому отвечаем версией принятого запроса. */
+static uint16_t tx_version = NE_PROTO_VERSION_CURRENT;
+
 void ne_port_init(UART_HandleTypeDef *u, ne_packet_handler_t h)
 {
     ne_uart = u;
@@ -144,6 +148,7 @@ void ne_port_init(UART_HandleTypeDef *u, ne_packet_handler_t h)
     frame_error_count = 0U;
     rx_timeout_count = 0U;
     last_rx_tick = HAL_GetTick();
+    tx_version = NE_PROTO_VERSION_CURRENT;
 
     /* Запуск приёма по 1 байту */
     if (HAL_UART_Receive_IT(ne_uart, &rx_buf_1, 1U) != HAL_OK) {
@@ -208,6 +213,8 @@ void ne_port_poll(void)
                                            &pkt, &consumed);
 
         if (status == NE_OK) {
+            /* Ответ — версией запроса (эталон отвечает 0x0002). */
+            tx_version = pkt.version;
             if (pkt_handler != NULL) {
                 pkt_handler(&pkt);
             }
@@ -244,17 +251,27 @@ void ne_port_poll(void)
     }
 }
 
+/* Префикс кадра: эталон (DataExchangeThread::SendExt) пишет 0xFF 0xFF
+   перед каждым пакетом — повторяем, чтобы линия вела себя так же. */
+#define NE_PORT_TX_PREAMBLE_LEN  2u
+
 int ne_port_send(ne_cmd_t cmd, const uint8_t *data, uint16_t data_len)
 {
     if (tx_busy) {
         return NE_ERR_NO_SPACE;
     }
 
-    int len = ne_build_packet(tx_buf, sizeof(tx_buf), cmd, data, data_len);
+    tx_buf[0] = 0xFFu;
+    tx_buf[1] = 0xFFu;
+
+    int len = ne_build_packet_ver(tx_buf + NE_PORT_TX_PREAMBLE_LEN,
+                                  sizeof(tx_buf) - NE_PORT_TX_PREAMBLE_LEN,
+                                  tx_version, cmd, data, data_len);
     if (len < 0) {
         return len;
     }
 
+    len += (int)NE_PORT_TX_PREAMBLE_LEN;
     tx_len = (uint16_t)len;
     tx_busy = 1U;
 
