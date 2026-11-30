@@ -192,12 +192,18 @@ else:
         check(ui.protection_labels[0x01000025]["text"] == "100.000",
               "на странице защит верхний предел перемещения")
         check(ui.link_label["text"] == "СВЯЗЬ", "индикатор связи включён")
-        ui._toggle_grip_top()
-        check(ui.grip_top and ui.grip_top_button["bg"] == pult_ui.ACCENT,
-              "кнопка захвата подсвечивается")
-        ui._hold_position()
+        ui._grip_top_close()
+        check(ui.grip_top and ui.grip_top_close_button["bg"] == pult_ui.ACCENT,
+              "кнопка «захват верх сжать» подсвечивается")
+        ui._grip_top_open()
+        check(not ui.grip_top and ui.grip_top_open_button["bg"] == pult_ui.ACCENT,
+              "кнопка «захват верх разжать» подсвечивается")
+        ui._grip_bottom_close()
+        ui._grip_bottom_open()
+        check(not ui.grip_bottom, "захват низ разжимается")
+        ui._return_to_zero()
         codes = [cmd for cmd, _ in decoded(s.tick(9.7))]
-        check(0x000000D6 in codes, "«удержать» отправила текущее L")
+        check(0x000000D6 in codes, "«возврат к 0» отправил удержание 0")
         ui._reset_null()
         codes = [cmd for cmd, _ in decoded(s.tick(9.8))]
         check(0x02000018 in codes, "сброс нуля отправлен")

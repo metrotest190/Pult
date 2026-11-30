@@ -11,13 +11,14 @@
 
     ПУСК           REMOTE_CONTROLLER_START_TEST  0x00100000
     СТОП           REMOTE_CONTROLLER_STOP_TEST   0x00100001
-    АВАР. СТОП     EMERGENCY_STOP                0x02000001
-    СТОП ПОРШНЯ    STOP_PISTON                   0x02000013
-    УДЕРЖАТЬ       SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT 0x000000D6
-                   (payload — текущее перемещение, float32)
+    F1             режим теста (как f1_key в StateControl)
+    F2             режим предтеста (как f2_key)
+    ВОЗВРАТ К 0    SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT 0x000000D6
+                   (payload — 0.0, float32)
+    УСТАНОВКА 0    POSITION_CALIBRATION 0x02000017
     СБРОС НУЛЯ     POSITION_CALIBRATION_RESET    0x02000018,
                    через 1 с POSITION_CALIBRATION 0x02000017 (sendNullDisplacementPos)
-    ЗАХВАТЫ        аппаратные кнопки пульта: в обмен не идут, только индикация
+    ЗАХВАТЫ        аппаратные кнопки пульта: «сжать»/«разжать», в обмен не идут
     ВВЕРХ          up_key:   медленный ход штока вверх (Traverse::moveUpSlow)
     ВНИЗ           down_key: медленный ход штока вниз (Traverse::moveDownSlow)
                    нажатие — SET_CONST_DISPLACEMENT_MODE (±DBL_MAX, скорость),
@@ -221,22 +222,19 @@ class PultWindow:
     def _build_buttons(self):
         frame = tk.Frame(self.root, bg=BG)
         frame.pack(fill="x", padx=12, pady=(0, 6))
-        for column in range(3):
+        for column in range(4):
             frame.grid_columnconfigure(column, weight=1)
 
         self._button(frame, "ПУСК", self._start_test, row=0, column=0)
         self._button(frame, "СТОП", self._stop_test, row=0, column=1)
-        self._button(frame, "АВАР. СТОП", self._emergency_stop, row=0,
-                     column=2, bg=RED, fg="white")
-        self._button(frame, "СТОП ПОРШНЯ", self._stop_piston, row=1, column=0)
-        self._button(frame, "УДЕРЖАТЬ", self._hold_position, row=1, column=1)
-        self._button(frame, "СБРОС НУЛЯ", self._reset_null, row=1, column=2)
+        self._button(frame, "СБРОС НУЛЯ", self._reset_null, row=0, column=2)
+        self._button(frame, "F1", self._mode_test, row=0, column=3)
         self.move_up_button = self._hold_button(frame, "▲ ВВЕРХ", 1,
-                                                row=2, column=0)
+                                                row=1, column=0)
         self.move_down_button = self._hold_button(frame, "▼ ВНИЗ", -1,
-                                                  row=2, column=1)
+                                                  row=1, column=1)
         encoder = tk.Frame(frame, bg=BG)
-        encoder.grid(row=2, column=2, sticky="nsew", padx=3, pady=3)
+        encoder.grid(row=1, column=2, sticky="nsew", padx=3, pady=3)
         for column, (text, delta) in enumerate((("ЭНКОДЕР −", -1),
                                                 ("ЭНКОДЕР +", 1))):
             tk.Button(encoder, text=text, command=lambda d=delta: self._encoder_step(d),
@@ -245,10 +243,18 @@ class PultWindow:
                       font=("Segoe UI", 9, "bold"), pady=6,
                       cursor="hand2").grid(row=0, column=column, sticky="nsew")
             encoder.grid_columnconfigure(column, weight=1)
-        self.grip_top_button = self._button(frame, "ЗАХВАТ ВЕРХ",
-                                            self._toggle_grip_top, row=3, column=0)
-        self.grip_bottom_button = self._button(frame, "ЗАХВАТ НИЗ",
-                                               self._toggle_grip_bottom, row=3, column=1)
+        self._button(frame, "F2", self._mode_pretest, row=1, column=3)
+        self.grip_top_close_button = self._button(
+            frame, "ЗАХВАТ ВЕРХ СЖАТЬ", self._grip_top_close, row=2, column=0)
+        self.grip_top_open_button = self._button(
+            frame, "ЗАХВАТ ВЕРХ РАЗЖАТЬ", self._grip_top_open, row=2, column=1)
+        self.grip_bottom_close_button = self._button(
+            frame, "ЗАХВАТ НИЗ СЖАТЬ", self._grip_bottom_close, row=2, column=2)
+        self.grip_bottom_open_button = self._button(
+            frame, "ЗАХВАТ НИЗ РАЗЖАТЬ", self._grip_bottom_open, row=2, column=3)
+        self._button(frame, "ВОЗВРАТ К 0", self._return_to_zero, row=3, column=0)
+        self._button(frame, "УСТАНОВКА ОБРАЗЦА", self._set_sample, row=3, column=1)
+        self._button(frame, "УСТАНОВКА 0", self._set_zero, row=3, column=2)
 
     def _hold_button(self, parent, text, direction, row, column):
         """Кнопка движения штока: ход на нажатии, стоп на отпускании."""
@@ -296,19 +302,20 @@ class PultWindow:
     def _stop_test(self):
         self._send(CMD_STOP_TEST)
 
-    def _emergency_stop(self):
-        self._send(CMD_EMERGENCY_STOP)
+    def _mode_test(self):
+        self._log("F1: режим теста (переключение режима пульта)")
 
-    def _stop_piston(self):
-        self._send(CMD_STOP_PISTON)
+    def _mode_pretest(self):
+        self._log("F2: режим предтеста (переключение режима пульта)")
 
-    def _hold_position(self):
-        position = self.values.get("position")
-        if position is None:
-            self._log("удержание: нет текущего перемещения в телеметрии")
-            return
-        self._send(CMD_HOLD_POSITION, struct.pack(">f", float(position)),
-                   "L = %.3f" % position)
+    def _return_to_zero(self):
+        self._send(CMD_HOLD_POSITION, struct.pack(">f", 0.0), "возврат к 0")
+
+    def _set_sample(self):
+        self._log("режим установки образца (переключение режима пульта)")
+
+    def _set_zero(self):
+        self._send(CMD_POSITION_CAL, note="установка 0")
 
     def _reset_null(self):
         # sendNullDisplacementPos(): сброс нуля, затем калибровка через 1 с.
@@ -316,21 +323,34 @@ class PultWindow:
         self.root.after(1000, lambda: self._send(CMD_POSITION_CAL,
                                                  note="калибровка"))
 
-    def _toggle_grip_top(self):
-        self.grip_top = not self.grip_top
+    def _grip_top_close(self):
+        self.grip_top = True
         self._apply_grip()
-        self._log("захват верх: %s (аппаратная кнопка, в обмен не идёт)"
-                  % ("закрыт" if self.grip_top else "открыт"))
+        self._log("захват верх: сжат (аппаратная кнопка, в обмен не идёт)")
 
-    def _toggle_grip_bottom(self):
-        self.grip_bottom = not self.grip_bottom
+    def _grip_top_open(self):
+        self.grip_top = False
         self._apply_grip()
-        self._log("захват низ: %s (аппаратная кнопка, в обмен не идёт)"
-                  % ("закрыт" if self.grip_bottom else "открыт"))
+        self._log("захват верх: разжат (аппаратная кнопка, в обмен не идёт)")
+
+    def _grip_bottom_close(self):
+        self.grip_bottom = True
+        self._apply_grip()
+        self._log("захват низ: сжат (аппаратная кнопка, в обмен не идёт)")
+
+    def _grip_bottom_open(self):
+        self.grip_bottom = False
+        self._apply_grip()
+        self._log("захват низ: разжат (аппаратная кнопка, в обмен не идёт)")
 
     def _apply_grip(self):
-        for button, active in ((self.grip_top_button, self.grip_top),
-                               (self.grip_bottom_button, self.grip_bottom)):
+        pairs = (
+            (self.grip_top_close_button, self.grip_top),
+            (self.grip_top_open_button, not self.grip_top),
+            (self.grip_bottom_close_button, self.grip_bottom),
+            (self.grip_bottom_open_button, not self.grip_bottom),
+        )
+        for button, active in pairs:
             button.configure(bg=ACCENT if active else PANEL,
                              fg="#04231f" if active else FG)
 
