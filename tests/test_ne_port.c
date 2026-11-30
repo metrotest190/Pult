@@ -334,8 +334,8 @@ static void test_send_path(void)
 
     reset_transport();
     ne_put_f32(payload, -1.5f);
-    len = ne_build_packet(expected, sizeof(expected),
-                          NE_CMD_GET_TEST_SIGNAL_POSITION_VALUE, payload, 4);
+    len = ne_build_packet_ver(expected, sizeof(expected), NE_PROTO_VERSION_1,
+                              NE_CMD_GET_TEST_SIGNAL_POSITION_VALUE, payload, 4);
     CHECK(len > 0);
 
     /* Эталон шлёт перед пакетом два байта 0xFF — проверяем тот же префикс. */
@@ -379,8 +379,8 @@ static void test_send_max_payload(void)
     for (uint16_t i = 0U; i < NE_MAX_DATA_LEN; i++) {
         data[i] = (uint8_t)((i * 7u) + 3u);
     }
-    len = ne_build_packet(expected, sizeof(expected), NE_CMD_SET_MACHINE_PARAMS,
-                          data, NE_MAX_DATA_LEN);
+    len = ne_build_packet_ver(expected, sizeof(expected), NE_PROTO_VERSION_1,
+                              NE_CMD_SET_MACHINE_PARAMS, data, NE_MAX_DATA_LEN);
     CHECK_EQ(len, (int)(NE_MIN_PACKET_SIZE + NE_MAX_DATA_LEN));
 
     /* Больше максимального payload — отказ по размеру. */

@@ -35,7 +35,9 @@ extern "C" {
 
 #define NE_PROTO_VERSION_1         0x0001u
 #define NE_PROTO_VERSION_1_1       0x0002u  /* как DATA_EXCHANGE_PROTOCOL_VERSION_1_1 */
-#define NE_PROTO_VERSION_CURRENT   NE_PROTO_VERSION_1
+/* Пульт (как имитатор tools/pult_sim.py и эталон) шлёт кадры версией 0x0002:
+   обе версии обслуживаются одинаково, но совпадать должны побайтово. */
+#define NE_PROTO_VERSION_CURRENT   NE_PROTO_VERSION_1_1
 
 #define NE_HEAD_SIZE               10u  /* start(2)+ver(2)+cmd(4)+len(2) */
 #define NE_CRC_SIZE                4u

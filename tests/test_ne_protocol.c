@@ -79,7 +79,9 @@ static void test_build(void)
 
     CHECK_EQ(len, 18);
     CHECK_EQ(ne_get_u16(out + 0), NE_START_WORD);
-    CHECK_EQ(ne_get_u16(out + 2), NE_PROTO_VERSION_1);
+    /* Пульт шлёт версию 0x0002 — ту же, что имитатор tools/pult_sim.py. */
+    CHECK_EQ(ne_get_u16(out + 2), NE_PROTO_VERSION_CURRENT);
+    CHECK_EQ(ne_get_u16(out + 2), 0x0002u);
     CHECK_EQ(ne_get_u32(out + 4), NE_CMD_GET_HW_CMD);
     CHECK_EQ(ne_get_u16(out + 8), 4);
     CHECK(memcmp(out + 10, data, 4) == 0);
@@ -111,7 +113,7 @@ static void test_parse_roundtrip(void)
     CHECK(len > 0);
     memset(&pkt, 0, sizeof(pkt));
     CHECK_EQ(ne_parse_packet(pkt_buf, (size_t)len, &pkt, &consumed), NE_OK);
-    CHECK_EQ(pkt.version, NE_PROTO_VERSION_1);
+    CHECK_EQ(pkt.version, NE_PROTO_VERSION_CURRENT);
     CHECK_EQ(pkt.cmd, NE_CMD_SET_TEST_SIGNAL_POSITION_VALUE);
     CHECK_EQ(pkt.data_len, 4);
     CHECK_EQ(consumed, (size_t)len);
