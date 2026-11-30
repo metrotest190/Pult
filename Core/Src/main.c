@@ -183,6 +183,10 @@ static void TjcCommunicationInit(void);
 static void NeOnPacket(const ne_packet_t *pkt);
 static int NePortSend(uint16_t version, ne_cmd_t cmd,
                       const uint8_t *data, uint16_t data_len);
+static int NePortRaw(const uint8_t *data, uint16_t len);
+static void NeRequestZeroCalibration(void);
+static void NeZeroCalibrationTick(void);
+static void NeToggleTest(void);
 extern void intToStr(int num, char* str);
 extern void uart_send_char(char ch);
 extern void uart_send_string(char* str);
@@ -389,6 +393,8 @@ void SwitchTechnology_Logic(void) {
 
     ProcessButtons();
     ne_port_poll();
+    ne_app_tick(&ne_app, HAL_GetTick());
+    NeZeroCalibrationTick();
     ProcessTjcRx();
     TrackForcePeak();   /* фиксация L/D при максимуме силы — до отрисовки */
 
@@ -456,7 +462,7 @@ void SwitchTechnology_Logic(void) {
             tjc_send_val("x0", "val", FloatToTjcValue(f_peak_locked ? f_peak_l_value : ne_app.pos));
             tjc_send_val("x1", "val", FloatToTjcValue(f_peak_locked ? f_peak_value   : ne_app.strain));
             tjc_send_val("x2", "val", FloatToTjcValue(f_peak_locked ? f_peak_d_value : ne_app.deform));
-            tjc_send_val("x3", "val", FloatToTjcValue(holdingFloat3.f));
+            tjc_send_val("x3", "val", FloatToTjcValue((float)ne_app.time_s));
 
             {
                 char num_str[6];
@@ -643,7 +649,7 @@ int main(void)
     TjcCommunicationInit();
 
     /* USART1 — новый протокол NeModbus (вместо Modbus RTU slave 0x0A). */
-    ne_app_init(&ne_app, NePortSend);
+    ne_app_init(&ne_app, NePortSend, NePortRaw, HAL_GetTick());
     ne_port_init(&huart1, NeOnPacket);
 
     /* TIM4 DMA channels are configured by CubeMX in DMA_CIRCULAR mode.
@@ -967,6 +973,46 @@ static int NePortSend(uint16_t version, ne_cmd_t cmd, const uint8_t *data,
     return ne_port_send(version, cmd, data, data_len);
 }
 
+/* Рукопожатие эталона: ровно два байта 0xFF 0xFF, без кадра. */
+static int NePortRaw(const uint8_t *data, uint16_t len)
+{
+    return ne_port_send_raw(data, len);
+}
+
+/* Ход штока кнопкой: медленный, как Traverse::moveUpSlow в эталоне
+   (settings speed / speed_divisor = 30 / 2). */
+#define JOG_SPEED_MM_S  15.0
+
+/* «Запись нуля» (PA12): POSITION_CALIBRATION_RESET, через 1 с —
+   POSITION_CALIBRATION, как DataExchangeThread::sendNullDisplacementPos(). */
+static uint32_t zero_cal_at;
+
+static void NeRequestZeroCalibration(void)
+{
+    if (ne_app_position_calibration_reset(&ne_app)) {
+        zero_cal_at = HAL_GetTick() + 1000u;
+    }
+}
+
+static void NeZeroCalibrationTick(void)
+{
+    if ((zero_cal_at != 0u) &&
+        ((int32_t)(HAL_GetTick() - zero_cal_at) >= 0)) {
+        zero_cal_at = 0u;
+        (void)ne_app_position_calibration(&ne_app);
+    }
+}
+
+/* «Пуск» (PB9): пока испытание не идёт — START_TEST, иначе STOP_TEST. */
+static void NeToggleTest(void)
+{
+    if (ne_app.test_status == 0u) {
+        (void)ne_app_start_test(&ne_app);
+    } else {
+        (void)ne_app_stop_test(&ne_app);
+    }
+}
+
 static void NeOnPacket(const ne_packet_t *pkt)
 {
     ne_app_on_packet(&ne_app, pkt);
@@ -1040,7 +1086,7 @@ void ProcessButtons(void) {
                 break;
             case 8:  tjc_send_val("p3", "pic", 22); break;
             case 11: tjc_send_val("p6", "pic", 12); break;
-            case 12: tjc_send_val("p6", "pic", 13); ResetForcePeak(); break;
+            case 12: tjc_send_val("p6", "pic", 13); ResetForcePeak(); NeRequestZeroCalibration(); break;
             case 15: tjc_send_val("p6", "pic", 4); break;
         }
         maskA &= (uint16_t)(maskA - 1);  // Сбрасываем младший установленный бит
@@ -1052,10 +1098,17 @@ void ProcessButtons(void) {
     if (((pressed_A | released_A) & ((1U << 6) | (1U << 7))) != 0U) {
         if ((current_A & (1U << 6)) != 0U) {
             ne_app.hw_cmd = 5;
+            if (ne_app.jog_dir <= 0) {
+                (void)ne_app_jog_start(&ne_app, +1, JOG_SPEED_MM_S);
+            }
         } else if ((current_A & (1U << 7)) != 0U) {
             ne_app.hw_cmd = -5;
+            if (ne_app.jog_dir >= 0) {
+                (void)ne_app_jog_start(&ne_app, -1, JOG_SPEED_MM_S);
+            }
         } else {
             ne_app.hw_cmd = 0;
+            ne_app_jog_stop(&ne_app);
         }
     }
 
@@ -1071,7 +1124,7 @@ void ProcessButtons(void) {
             /* Захваты: индикация только в p1/p3, поле p6 не трогаем. */
             case 3:  tjc_send_val("p3", "pic", 21); break;
             case 8:  tjc_send_val("p6", "pic", 2); break;
-            case 9:  tjc_send_val("p6", "pic", 3); ResetForcePeak(); break;
+            case 9:  tjc_send_val("p6", "pic", 3); ResetForcePeak(); NeToggleTest(); break;
             case 12: encoder_btn_pressed = 1; encoder_value = 0; break;
             case 15: tjc_send_val("p1", "pic", 18); break;
         }

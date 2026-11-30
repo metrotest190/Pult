@@ -2,7 +2,13 @@
  * @file ne_port.c
  * @brief Транспортный слой NeModbus для USART1.
  *
- * Переносит функциональность Modbus portserial.c на новый протокол.
+ * Приём — по байту в ring buffer, сборка кадров — в ne_port_poll().
+ * Передача — через очередь кадров: главный цикл может заказать пачку
+ * запросов (firstMsg) и несколько команд кнопок подряд, а передатчик
+ * один. Если HAL не прислал TxCplt за NE_PORT_TX_TIMEOUT_MS, передатчик
+ * считается залипшим: передача прерывается и очередь продолжается,
+ * иначе один сбой UART навсегда лишал пульт ответов.
+ *
  * HAL-колбэки для USART1 (NeModbus) и USART3 (TJC) живут здесь,
  * чтобы избежать дублирования.
  */
@@ -28,6 +34,8 @@ static uint8_t rx_buf_1;
 
 static volatile uint32_t rx_overflow_count;
 static volatile uint32_t tx_error_count;
+static volatile uint32_t tx_timeout_count;
+static volatile uint32_t tx_dropped_count;
 static volatile uint32_t crc_error_count;
 static volatile uint32_t frame_error_count;
 static volatile uint32_t rx_timeout_count;
@@ -113,24 +121,105 @@ static uint8_t ring_pop(void)
 }
 
 /* ================================================================== */
-/*  Транспортный слой                                                   */
+/*  Очередь передачи                                                   */
 /* ================================================================== */
 static UART_HandleTypeDef *ne_uart;
 static ne_packet_handler_t pkt_handler;
 
-/* Буферы */
-static uint8_t tx_buf[NE_PORT_TX_BUF_SIZE];
-static volatile uint8_t tx_busy;
+/* Кадр лежит в очереди записью [len_lo][len_hi][data...]; в работающий
+   передатчик он копируется в tx_scratch, поэтому запись может
+   разворачиваться через конец кольца. */
+static uint8_t  tx_queue[NE_PORT_TX_QUEUE_SIZE];
+static uint16_t tx_head;
+static uint16_t tx_used;
+
+static uint8_t  tx_scratch[NE_PORT_TX_BUF_SIZE];
+static volatile uint8_t  tx_busy;
+static uint32_t tx_started_tick;
 
 /* Префикс кадра: эталон (DataExchangeThread::SendExt) пишет 0xFF 0xFF
    перед каждым пакетом — повторяем, чтобы линия вела себя так же. */
 #define NE_PORT_TX_PREAMBLE_LEN  2u
+
+/* Сборка кадра перед постановкой в очередь (не пересекается с TX). */
+static uint8_t  tx_frame[NE_PORT_TX_BUF_SIZE];
 
 /* Накопительный буфер приёма (не пересекается с TX).
    Пакет приходит по одному байту и может не собраться за один вызов
    ne_port_poll(); неразобранный остаток живёт здесь до следующего вызова. */
 static uint8_t  rx_acc[NE_PORT_RX_RING_SIZE];
 static uint16_t rx_acc_len;
+
+/* Запустить передачу следующего кадра. Вызывать с запрещёнными IRQ. */
+static void tx_kick_locked(void)
+{
+    uint16_t len;
+    uint16_t i;
+
+    if (tx_busy || (tx_used < 2U) || (ne_uart == NULL)) {
+        return;
+    }
+
+    len = (uint16_t)tx_queue[tx_head];
+    tx_head = (uint16_t)((tx_head + 1U) % NE_PORT_TX_QUEUE_SIZE);
+    len |= (uint16_t)((uint16_t)tx_queue[tx_head] << 8);
+    tx_head = (uint16_t)((tx_head + 1U) % NE_PORT_TX_QUEUE_SIZE);
+    tx_used = (uint16_t)(tx_used - 2U);
+
+    if ((len == 0U) || (len > NE_PORT_TX_BUF_SIZE) || (len > tx_used)) {
+        /* Битая запись: очередь восстановить нельзя, чистим её. */
+        tx_head = 0U;
+        tx_used = 0U;
+        tx_error_count++;
+        return;
+    }
+
+    for (i = 0U; i < len; i++) {
+        tx_scratch[i] = tx_queue[tx_head];
+        tx_head = (uint16_t)((tx_head + 1U) % NE_PORT_TX_QUEUE_SIZE);
+    }
+    tx_used = (uint16_t)(tx_used - len);
+
+    tx_busy = 1U;
+    tx_started_tick = HAL_GetTick();
+    if (HAL_UART_Transmit_IT(ne_uart, tx_scratch, len) != HAL_OK) {
+        tx_busy = 0U;
+        tx_error_count++;
+    }
+}
+
+static int tx_push(const uint8_t *data, uint16_t len)
+{
+    uint32_t p;
+    uint16_t tail;
+    uint16_t i;
+
+    if ((data == NULL) || (len == 0U) || (len > NE_PORT_TX_BUF_SIZE)) {
+        return NE_ERR_TOO_BIG;
+    }
+
+    p = ne_irq_save();
+    if ((uint32_t)tx_used + 2U + len > NE_PORT_TX_QUEUE_SIZE) {
+        tx_dropped_count++;
+        ne_irq_restore(p);
+        return NE_ERR_NO_SPACE;
+    }
+
+    tail = (uint16_t)((tx_head + tx_used) % NE_PORT_TX_QUEUE_SIZE);
+    tx_queue[tail] = (uint8_t)(len & 0xFFu);
+    tail = (uint16_t)((tail + 1U) % NE_PORT_TX_QUEUE_SIZE);
+    tx_queue[tail] = (uint8_t)(len >> 8);
+    tail = (uint16_t)((tail + 1U) % NE_PORT_TX_QUEUE_SIZE);
+    for (i = 0U; i < len; i++) {
+        tx_queue[tail] = data[i];
+        tail = (uint16_t)((tail + 1U) % NE_PORT_TX_QUEUE_SIZE);
+    }
+    tx_used = (uint16_t)(tx_used + 2U + len);
+
+    tx_kick_locked();
+    ne_irq_restore(p);
+    return (int)len;
+}
 
 void ne_port_init(UART_HandleTypeDef *u, ne_packet_handler_t h)
 {
@@ -139,9 +228,16 @@ void ne_port_init(UART_HandleTypeDef *u, ne_packet_handler_t h)
 
     ring_reset();
     rx_acc_len = 0U;
+
+    tx_head = 0U;
+    tx_used = 0U;
     tx_busy = 0U;
+    tx_started_tick = HAL_GetTick();
+
     rx_overflow_count = 0U;
     tx_error_count = 0U;
+    tx_timeout_count = 0U;
+    tx_dropped_count = 0U;
     crc_error_count = 0U;
     frame_error_count = 0U;
     rx_timeout_count = 0U;
@@ -157,7 +253,7 @@ static void rx_acc_fill_from_ring(void)
 {
     const uint16_t before = rx_acc_len;
 
-    while (rx_acc_len < (uint16_t)sizeof(rx_acc)) {
+    while (rx_acc_len < NE_PORT_RX_RING_SIZE) {
         if (ring_len() == 0U) {
             break;
         }
@@ -181,6 +277,17 @@ static void rx_acc_drop(uint16_t count)
 
 void ne_port_poll(void)
 {
+    /* Сторожевой таймаут передатчика: TxCplt не пришёл — перезапуск. */
+    if (tx_busy &&
+        ((uint32_t)(HAL_GetTick() - tx_started_tick) >= NE_PORT_TX_TIMEOUT_MS)) {
+        const uint32_t p = ne_irq_save();
+        (void)HAL_UART_AbortTransmit(ne_uart);
+        tx_busy = 0U;
+        tx_timeout_count++;
+        tx_kick_locked();
+        ne_irq_restore(p);
+    }
+
     if ((rx_acc_len == 0U) && (ring_len() == 0U)) {
         return;
     }
@@ -251,30 +358,28 @@ void ne_port_poll(void)
 int ne_port_send(uint16_t version, ne_cmd_t cmd, const uint8_t *data,
                  uint16_t data_len)
 {
-    if (tx_busy) {
-        return NE_ERR_NO_SPACE;
-    }
+    int len;
 
-    tx_buf[0] = 0xFFu;
-    tx_buf[1] = 0xFFu;
+    tx_frame[0] = 0xFFu;
+    tx_frame[1] = 0xFFu;
 
-    int len = ne_build_packet_ver(tx_buf + NE_PORT_TX_PREAMBLE_LEN,
-                                  sizeof(tx_buf) - NE_PORT_TX_PREAMBLE_LEN,
-                                  version, cmd, data, data_len);
+    len = ne_build_packet_ver(tx_frame + NE_PORT_TX_PREAMBLE_LEN,
+                              sizeof(tx_frame) - NE_PORT_TX_PREAMBLE_LEN,
+                              version, cmd, data, data_len);
     if (len < 0) {
         return len;
     }
 
     len += (int)NE_PORT_TX_PREAMBLE_LEN;
-    tx_busy = 1U;
-
-    if (HAL_UART_Transmit_IT(ne_uart, tx_buf, (uint16_t)len) != HAL_OK) {
-        tx_busy = 0U;
-        tx_error_count++;
+    if (tx_push(tx_frame, (uint16_t)len) < 0) {
         return NE_ERR_NO_SPACE;
     }
-
     return len;
+}
+
+int ne_port_send_raw(const uint8_t *data, uint16_t len)
+{
+    return tx_push(data, len);
 }
 
 static uint32_t counter_get(const volatile uint32_t *counter)
@@ -310,13 +415,48 @@ uint32_t ne_port_tx_error_count(void)
     return counter_get(&tx_error_count);
 }
 
+uint32_t ne_port_tx_timeout_count(void)
+{
+    return counter_get(&tx_timeout_count);
+}
+
+uint32_t ne_port_tx_dropped_count(void)
+{
+    return counter_get(&tx_dropped_count);
+}
+
+uint16_t ne_port_tx_pending(void)
+{
+    const uint32_t p = ne_irq_save();
+    uint16_t frames = 0U;
+    uint16_t off = 0U;
+
+    /* Считаем записи, не разбирая их: нужен только счётчик для лога. */
+    while ((uint16_t)(off + 2U) <= tx_used) {
+        uint16_t tail = (uint16_t)((tx_head + off) % NE_PORT_TX_QUEUE_SIZE);
+        uint16_t len = tx_queue[tail];
+        tail = (uint16_t)((tail + 1U) % NE_PORT_TX_QUEUE_SIZE);
+        len |= (uint16_t)((uint16_t)tx_queue[tail] << 8);
+        if ((uint16_t)(off + 2U + len) > tx_used) {
+            break;
+        }
+        off = (uint16_t)(off + 2U + len);
+        frames++;
+    }
+    ne_irq_restore(p);
+    return (uint16_t)(frames + (tx_busy ? 1U : 0U));
+}
+
 /* ================================================================== */
 /*  HAL-колбэки (единственный экземпляр)                               */
 /* ================================================================== */
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
     if ((ne_uart != NULL) && (huart->Instance == ne_uart->Instance)) {
+        const uint32_t p = ne_irq_save();
         tx_busy = 0U;
+        tx_kick_locked();
+        ne_irq_restore(p);
     } else if (huart->Instance == TJC_UART_INS) {
         tjc_uart_tx_complete_isr();
     }

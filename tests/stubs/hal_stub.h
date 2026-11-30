@@ -27,6 +27,9 @@ void stub_advance_ms(uint32_t ms);
 /* Выставить виртуальное время (проверка переполнения счётчика). */
 void stub_set_ms(uint32_t ms);
 
+/* Сколько раз вызывался HAL_UART_AbortTransmit (сторожевой таймаут TX). */
+unsigned stub_tx_abort_calls(void);
+
 /* Сколько раз вызывались TJC-хуки (в этих тестах — ноль). */
 unsigned stub_tjc_rx_calls(void);
 unsigned stub_tjc_error_calls(void);

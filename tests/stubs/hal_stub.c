@@ -66,6 +66,22 @@ HAL_StatusTypeDef HAL_UART_AbortReceive_IT(UART_HandleTypeDef *huart)
     return HAL_OK;
 }
 
+/* Прерывание «залипшей» передачи: счётчик вызовов позволяет тесту
+   убедиться, что сторожевой таймаут действительно сработал. */
+static unsigned tx_abort_calls;
+
+HAL_StatusTypeDef HAL_UART_AbortTransmit(UART_HandleTypeDef *huart)
+{
+    (void)huart;
+    tx_abort_calls++;
+    return HAL_OK;
+}
+
+unsigned stub_tx_abort_calls(void)
+{
+    return tx_abort_calls;
+}
+
 /* В этих тестах работает только USART1, поэтому TJC-хуки только считаются. */
 void tjc_uart_rx_isr(uint8_t byte)
 {

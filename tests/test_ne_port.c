@@ -324,7 +324,8 @@ static void test_rx_overflow_counter(void)
     CHECK_EQ(rx_calls, 1);
 }
 
-/* Передача: пакет уходит целиком, занятый передатчик даёт NE_ERR_NO_SPACE. */
+/* Передача: пакет уходит целиком; занятый передатчик ставит кадр в
+   очередь, а не теряет его. */
 static void test_send_path(void)
 {
     uint8_t expected[64];
@@ -345,21 +346,25 @@ static void test_send_path(void)
     CHECK_EQ(stub_tx()[0], 0xFFu);
     CHECK_EQ(stub_tx()[1], 0xFFu);
     CHECK(memcmp(stub_tx() + 2, expected, (size_t)len) == 0);
+    CHECK_EQ(ne_port_tx_pending(), 1u);      /* идёт передача, очередь пуста */
 
-    /* Передатчик занят — второй ответ не ставится в очередь. */
-    CHECK_EQ(ne_port_send(NE_PROTO_VERSION_1_1, NE_CMD_GET_HW_CMD, payload, 4),
-             NE_ERR_NO_SPACE);
-
-    /* Версия ответа берётся из аргумента: 0x0002 — как запрос версии 1.1. */
-    stub_tx_complete();
+    /* Передатчик занят: второй кадр встаёт в очередь с тем же возвратом. */
     len = ne_build_packet_ver(expected, sizeof(expected),
                               NE_PROTO_VERSION_1_1,
                               NE_CMD_GET_HW_CMD, payload, 4);
     CHECK_EQ(ne_port_send(NE_PROTO_VERSION_1_1, NE_CMD_GET_HW_CMD, payload, 4),
              len + 2);
+    CHECK_EQ(ne_port_tx_pending(), 2u);      /* текущий + один в очереди */
+
+    /* Завершение передачи запускает следующий кадр из очереди. */
+    stub_tx_complete();
+    CHECK_EQ(stub_tx_len(), (uint16_t)(len + 2));
     CHECK_EQ(stub_tx()[2 + 3], (uint8_t)(NE_PROTO_VERSION_1_1 & 0xFFu));
     CHECK(memcmp(stub_tx() + 2, expected, (size_t)len) == 0);
+    CHECK_EQ(ne_port_tx_pending(), 1u);
+
     stub_tx_complete();
+    CHECK_EQ(ne_port_tx_pending(), 0u);
 }
 
 /* Максимальный payload 185 байт должен уходить целиком. Раньше TX-буфер
@@ -392,6 +397,81 @@ static void test_send_max_payload(void)
     CHECK(ne_port_send(NE_PROTO_VERSION_1, NE_CMD_GET_MODE, NULL, 0) > 0);
 }
 
+/* Очередь конечна: лишний кадр отклоняется и считается, а не пропадает молча. */
+static void test_send_queue_full(void)
+{
+    uint8_t data[NE_MAX_DATA_LEN];
+    uint32_t dropped_before;
+    int accepted = 0;
+
+    reset_transport();
+    dropped_before = ne_port_tx_dropped_count();
+    for (uint16_t i = 0U; i < NE_MAX_DATA_LEN; i++) {
+        data[i] = (uint8_t)i;
+    }
+
+    for (int i = 0; i < 8; i++) {
+        if (ne_port_send(NE_PROTO_VERSION_1, NE_CMD_SET_MACHINE_PARAMS, data,
+                         NE_MAX_DATA_LEN) < 0) {
+            break;
+        }
+        accepted++;
+    }
+
+    CHECK(accepted >= 2);                    /* первый ушёл, остальные в очередь */
+    CHECK(accepted < 8);                     /* очередь действительно кончилась */
+    CHECK_EQ(ne_port_tx_dropped_count(), dropped_before + 1U);
+
+    /* Разгребаем очередь: каждый TxCplt запускает следующий кадр. */
+    for (int i = 0; i < accepted; i++) {
+        stub_tx_complete();
+    }
+    CHECK_EQ(ne_port_tx_pending(), 0u);
+}
+
+/* «Залипший» передатчик: без TxCplt передача перезапускается по таймауту,
+   иначе пульт навсегда переставал отвечать. */
+static void test_tx_watchdog(void)
+{
+    uint8_t payload[4];
+    unsigned aborts_before;
+
+    reset_transport();
+    ne_put_f32(payload, 1.0f);
+    aborts_before = stub_tx_abort_calls();
+
+    CHECK(ne_port_send(NE_PROTO_VERSION_1, NE_CMD_GET_HW_CMD, payload, 4) > 0);
+    CHECK_EQ(ne_port_tx_pending(), 1u);
+
+    stub_advance_ms(NE_PORT_TX_TIMEOUT_MS - 1U);
+    ne_port_poll();
+    CHECK_EQ(ne_port_tx_timeout_count(), 0U);
+
+    stub_advance_ms(2U);
+    ne_port_poll();
+    CHECK_EQ(ne_port_tx_timeout_count(), 1U);
+    CHECK(stub_tx_abort_calls() > aborts_before);
+    CHECK_EQ(ne_port_tx_pending(), 0u);
+
+    /* После сброса передатчик снова работает. */
+    CHECK(ne_port_send(NE_PROTO_VERSION_1, NE_CMD_GET_HW_CMD, payload, 4) > 0);
+    stub_tx_complete();
+    CHECK_EQ(ne_port_tx_pending(), 0u);
+}
+
+/* Рукопожатие эталона: ровно два байта 0xFF 0xFF без кадра. */
+static void test_send_raw_preamble(void)
+{
+    static const uint8_t preamble[2] = {0xFFu, 0xFFu};
+
+    reset_transport();
+    CHECK_EQ(ne_port_send_raw(preamble, 2u), 2);
+    CHECK_EQ(stub_tx_len(), 2u);
+    CHECK_EQ(stub_tx()[0], 0xFFu);
+    CHECK_EQ(stub_tx()[1], 0xFFu);
+    stub_tx_complete();
+}
+
 int main(void)
 {
     test_byte_by_byte();
@@ -406,6 +486,9 @@ int main(void)
     test_rx_overflow_counter();
     test_send_path();
     test_send_max_payload();
+    test_send_queue_full();
+    test_tx_watchdog();
+    test_send_raw_preamble();
 
     if (failures != 0) {
         printf("\n%d из %d проверок провалено\n", failures, checks);
