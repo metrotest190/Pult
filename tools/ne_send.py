@@ -24,9 +24,6 @@ CRC32 — стандартный (zlib), считается по заголов�
 
 GET-запросы повторяются при таймауте (по умолчанию 3 попытки, --retries N):
 потеря ответа на линии не роняет прогон.
-
-Ключевые события в Svix (нужен SVIX_API_KEY, см. tools/svix_webhooks.py):
-    python -X utf8 tools/ne_send.py -p COM13 --read get-pos --webhook
 """
 import argparse
 import struct
@@ -132,17 +129,6 @@ def corrupt(pkt, bad_version=False, bad_crc=False, garbage=0, truncate=None):
     return out
 
 
-def webhook_response(sender, name, cmd, data, port):
-    """Увести ответ пульта в Svix (--webhook)."""
-    sender.send("pult.response", {
-        "command": name,
-        "cmd": "0x%08X" % cmd,
-        "port": port,
-        "data_hex": data.hex(" ").upper(),
-        "text": describe(cmd, data),
-    })
-
-
 def main():
     ap = argparse.ArgumentParser(
         description="Отправитель пакетов NeModbus (USART1, 115200 8N1)")
@@ -172,19 +158,7 @@ def main():
                     help="испортить CRC (пульт должен молчать)")
     ap.add_argument("--bad-version", action="store_true",
                     help="версия 0x0000 с верным CRC (пульт должен молчать)")
-    ap.add_argument("--webhook", action="store_true",
-                    help="отправить ответ и таймаут в Svix (нужен SVIX_API_KEY)")
     args = ap.parse_args()
-
-    sender = None
-    if args.webhook:
-        try:
-            from svix_webhooks import WebhookSender
-        except ImportError:
-            sys.exit("нет svix: python -m pip install svix")
-        sender = WebhookSender.from_env()
-        if sender is None:
-            sys.exit("SVIX_API_KEY не задан в окружении — вебхуки выключены")
 
     cmd = CMD[args.command]
     pkt = build(cmd, payload(args.command, args.value))
@@ -253,17 +227,9 @@ def main():
                     if len(rx_data) != expect_len:
                         continue
                     print("rx: %s" % describe(rx_cmd, rx_data))
-                    if sender is not None:
-                        webhook_response(sender, args.command, rx_cmd, rx_data,
-                                         args.port)
                     return
                 if pos > 4096:
                     buf, pos = buf[pos:], 0
-        if sender is not None:
-            sender.send("pult.link.timeout", {
-                "command": args.command, "port": args.port,
-                "timeout_s": args.timeout,
-            })
         sys.exit("ответа нет: %d попыток по %.1f с" % (tries, args.timeout))
 
 

@@ -118,37 +118,3 @@ pultwithgit) имеют одинаковый формат кадра и обсл
 A5 5A 00 01 00 00 00 49 00 04 41 48 00 00 90 66 7B 4D
 └ start ┘ └ver ┘ └── cmd ──┘ └len ┘ └─ data ─┘ └── CRC ──┘
 ```
-
-## Вебхуки Svix (ПК-стенд)
-
-`tools/ne_send.py --webhook` и `tools/svix_webhooks.py` отправляют ключевые
-события стенда в [Svix](https://docs.svix.com/quickstart): подпись по
-Standard Webhooks, повторные доставки и журнал попыток остаются на стороне
-Svix, эндпоинт клиента получает заголовки `svix-id`, `svix-timestamp`,
-`svix-signature`.
-
-| Событие | Когда отправляется |
-|---|---|
-| `pult.link.timeout` | ответа на `--read` не было за `--timeout` |
-| `pult.response` | любой другой ответ на `GET_*` |
-| `pult.selftest` | проверка ключа: `tools/svix_webhooks.py --selftest` |
-
-Настройка — переменные окружения, шаблон в `.env.example`:
-
-| Переменная | Смысл |
-|---|---|
-| `SVIX_API_KEY` | ключ API Svix; пусто — вебхуки выключены |
-| `SVIX_APP_ID` | id/uid приложения Svix; пусто — приложение `pult-bench` создаётся само |
-| `SVIX_SERVER_URL` | адрес API своего региона, необязательно |
-
-```powershell
-python -m pip install svix pyserial
-$env:SVIX_API_KEY = "..."      # ключ из dashboard.svix.com
-python -X utf8 tools/ne_send.py -p COM13 --read get-pos --webhook
-python -X utf8 tools/svix_webhooks.py --selftest
-```
-
-Payload — JSON: `command` (имя команды), `cmd` (код), `port`, `data_hex` и
-`text` (тот же разбор, что печатает `ne_send.py`). Ошибка Svix (ключ, сеть,
-квота) работу с пультом не прерывает: сообщение уходит в stderr, опрос
-продолжается.
