@@ -267,8 +267,8 @@ else:
         codes = [cmd for cmd, _ in frames]
         check(0x0000100E in codes, "ВВЕРХ начал ход штока")
         start = [data for cmd, data in frames if cmd == 0x0000100E][0]
-        check(struct.unpack(">d", start[:8])[0] > 0,
-              "вверх — положительное направление (DBL_MAX)")
+        check(struct.unpack(">d", start[:8])[0] < 0,
+              "вверх — отрицательное направление на этом стенде (−DBL_MAX)")
         check(struct.unpack(">d", start[8:])[0]
               == pult_ui.SPEED / pult_ui.SPEED_DIVISOR,
               "скорость медленного хода = speed / speed_divisor")
