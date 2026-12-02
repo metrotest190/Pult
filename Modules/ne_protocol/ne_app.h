@@ -153,6 +153,14 @@ int ne_app_return_to_zero(ne_app_state_t *st);
 int ne_app_position_calibration(ne_app_state_t *st);
 /** POSITION_CALIBRATION_RESET (вызывать с ne_app_position_calibration). */
 int ne_app_position_calibration_reset(ne_app_state_t *st);
+/** ADC_CALIBRATION. Обнуление силы F: замер нуля АЦП (Task::ADC_CALIBRATION). */
+int ne_app_adc_calibration(ne_app_state_t *st);
+/** ADC_CALIBRATION_RESET (вызывать с ne_app_adc_calibration). */
+int ne_app_adc_calibration_reset(ne_app_state_t *st);
+/** DEFORMATION_CALIBRATION. Обнуление деформации D. */
+int ne_app_deformation_calibration(ne_app_state_t *st);
+/** DEFORMATION_CALIBRATION_RESET (вызывать с ne_app_deformation_calibration). */
+int ne_app_deformation_calibration_reset(ne_app_state_t *st);
 
 /**
  * @brief Начать ход штока кнопкой (как Traverse::moveUpSlow/moveDownSlow).

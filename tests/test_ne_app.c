@@ -488,6 +488,11 @@ static void test_command_requires_link(void)
     CHECK_EQ(ne_app_stop_piston(&st), 0);
     CHECK_EQ(ne_app_return_to_zero(&st), 0);
     CHECK_EQ(ne_app_position_calibration(&st), 0);
+    CHECK_EQ(ne_app_position_calibration_reset(&st), 0);
+    CHECK_EQ(ne_app_adc_calibration(&st), 0);
+    CHECK_EQ(ne_app_adc_calibration_reset(&st), 0);
+    CHECK_EQ(ne_app_deformation_calibration(&st), 0);
+    CHECK_EQ(ne_app_deformation_calibration_reset(&st), 0);
     CHECK_EQ(ne_app_jog_start(&st, 1, 15.0), 0);
     ne_app_jog_stop(&st);
     CHECK_EQ(sent_count, 0);
@@ -516,7 +521,22 @@ static void test_button_commands(void)
     CHECK_EQ(ne_app_position_calibration(&st), 1);
     CHECK_EQ(sent[4].cmd, NE_CMD_POSITION_CALIBRATION);
 
-    CHECK_EQ(sent_count, 5);
+    /* Обнуление F (АЦП) и D (деформация) — те же пары RESET/CALIBRATION. */
+    CHECK_EQ(ne_app_adc_calibration_reset(&st), 1);
+    CHECK_EQ(sent[5].cmd, NE_CMD_ADC_CALIBRATION_RESET);
+    CHECK_EQ(sent[5].data_len, 0u);
+
+    CHECK_EQ(ne_app_adc_calibration(&st), 1);
+    CHECK_EQ(sent[6].cmd, NE_CMD_ADC_CALIBRATION);
+    CHECK_EQ(sent[6].data_len, 0u);
+
+    CHECK_EQ(ne_app_deformation_calibration_reset(&st), 1);
+    CHECK_EQ(sent[7].cmd, NE_CMD_DEFORMATION_CALIBRATION_RESET);
+
+    CHECK_EQ(ne_app_deformation_calibration(&st), 1);
+    CHECK_EQ(sent[8].cmd, NE_CMD_DEFORMATION_CALIBRATION);
+
+    CHECK_EQ(sent_count, 9);
 }
 
 /* Возврат к 0 — удержание координаты 0.0 (float32 в payload). */

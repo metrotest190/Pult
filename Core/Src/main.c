@@ -983,13 +983,32 @@ static int NePortRaw(const uint8_t *data, uint16_t len)
    (settings speed / speed_divisor = 30 / 2). */
 #define JOG_SPEED_MM_S  15.0
 
-/* «Запись нуля» (PA12): POSITION_CALIBRATION_RESET, через 1 с —
-   POSITION_CALIBRATION, как DataExchangeThread::sendNullDisplacementPos(). */
+/* «Обнулить» (PA12): обнуление всех показаний F, L, D.
+   Эталон (DataExchangeThread::sendNullDisplacementPos) сбрасывает нуль
+   перемещения и через 1 с калибрует его. Стенд так же обнуляет силу
+   (Task::ADC_CALIBRATION) и деформацию, поэтому по кнопке уходит по каждой
+   оси пара «RESET, затем через 1 с CALIBRATION»:
+     F — ADC_CALIBRATION_RESET / ADC_CALIBRATION,
+     L — POSITION_CALIBRATION_RESET / POSITION_CALIBRATION,
+     D — DEFORMATION_CALIBRATION_RESET / DEFORMATION_CALIBRATION.
+   RESET сбрасывает прежнее смещение нуля, CALIBRATION замеряет новое по
+   текущему показанию — все три канала на экране становятся нулевыми. */
 static uint32_t zero_cal_at;
 
 static void NeRequestZeroCalibration(void)
 {
+    uint8_t sent = 0u;
+
+    if (ne_app_adc_calibration_reset(&ne_app)) {
+        sent = 1u;
+    }
     if (ne_app_position_calibration_reset(&ne_app)) {
+        sent = 1u;
+    }
+    if (ne_app_deformation_calibration_reset(&ne_app)) {
+        sent = 1u;
+    }
+    if (sent) {
         zero_cal_at = HAL_GetTick() + 1000u;
     }
 }
@@ -999,7 +1018,9 @@ static void NeZeroCalibrationTick(void)
     if ((zero_cal_at != 0u) &&
         ((int32_t)(HAL_GetTick() - zero_cal_at) >= 0)) {
         zero_cal_at = 0u;
+        (void)ne_app_adc_calibration(&ne_app);
         (void)ne_app_position_calibration(&ne_app);
+        (void)ne_app_deformation_calibration(&ne_app);
     }
 }
 

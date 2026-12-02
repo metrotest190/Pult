@@ -467,6 +467,26 @@ int ne_app_position_calibration_reset(ne_app_state_t *st)
     return ne_app_command(st, NE_CMD_POSITION_CALIBRATION_RESET, NULL, 0u);
 }
 
+int ne_app_adc_calibration(ne_app_state_t *st)
+{
+    return ne_app_command(st, NE_CMD_ADC_CALIBRATION, NULL, 0u);
+}
+
+int ne_app_adc_calibration_reset(ne_app_state_t *st)
+{
+    return ne_app_command(st, NE_CMD_ADC_CALIBRATION_RESET, NULL, 0u);
+}
+
+int ne_app_deformation_calibration(ne_app_state_t *st)
+{
+    return ne_app_command(st, NE_CMD_DEFORMATION_CALIBRATION, NULL, 0u);
+}
+
+int ne_app_deformation_calibration_reset(ne_app_state_t *st)
+{
+    return ne_app_command(st, NE_CMD_DEFORMATION_CALIBRATION_RESET, NULL, 0u);
+}
+
 int ne_app_jog_start(ne_app_state_t *st, int dir, double speed)
 {
     uint8_t buf[NE_APP_DOUBLE_LEN * 2u];
