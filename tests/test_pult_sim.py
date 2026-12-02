@@ -183,6 +183,14 @@ journal.action("→ ОБНУЛИТЬ")
 journal.tx(sim.PREAMBLE + sim.frame(sim.CMD_POSITION_CALIBRATION))
 journal.rx(sim.TM_SYNC_CHANNELS, sim.demo_channels(1.5, 2.5, 0.5, 7),
            "TM_SYNC_CHANNELS")
+board_same = struct.pack(">QQIBI", 0x1122334455667788, 0x99AABBCCDDEEFF00,
+                         7, 0, 1)
+journal.rx(sim.TM_BOARD_STATUS, board_same, "TM_BOARD_STATUS")
+journal.rx(sim.TM_BOARD_STATUS, board_same, "TM_BOARD_STATUS")
+journal.rx(sim.TM_BOARD_STATUS, board_same, "TM_BOARD_STATUS")
+journal.rx(sim.TM_BOARD_STATUS,
+           struct.pack(">QQIBI", 0x1122334455667788, 0x99AABBCCDDEEFF00,
+                       0, 0, 1), "TM_BOARD_STATUS")
 journal.close()
 with open(log_path, "r", encoding="utf-8") as handle:
     lines = handle.read().splitlines()
@@ -195,6 +203,12 @@ check(any(" RX " in line and "L=1.500" in line for line in lines),
       "телеметрия расшифрована в журнале")
 check("итого" in lines[-1] and "нажатий 1" in lines[-1],
       "в конце журнала итог")
+board_lines = [line for line in lines
+               if " RX " in line and "TM_BOARD_STATUS" in line]
+check(len(board_lines) == 2,
+      "повторный TM_BOARD_STATUS без изменений не пишется, смена режима — пишется")
+check(any("скрыто" in line and "2" in line for line in lines),
+      "в журнале видно, сколько повторов статуса скрыто")
 
 print("\n== 10. разбор телеметрии для экрана ==")
 channels = bytes([2]) + struct.pack(">H", 1) \

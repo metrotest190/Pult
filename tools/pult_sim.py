@@ -467,6 +467,11 @@ class SessionLog:
         self.file = open(path, "w", encoding="utf-8", newline="\n")
         self.started = time.monotonic()
         self.count = {"action": 0, "tx": 0, "rx": 0}
+        # Стенд шлёт TM_BOARD_STATUS чаще раза в секунду одним и тем же
+        # содержимым — повторы только забивают журнал. Пишем смену режима,
+        # а сколько повторов пропущено — сообщаем в итоге.
+        self.board_seen = None
+        self.board_skipped = 0
 
     def _write(self, tag, text):
         self.file.write("%s %8.2f %-3s %s\n"
@@ -507,9 +512,13 @@ class SessionLog:
                 ch.get("deformation", float("nan")), ch.get("time"))
         elif cmd == TM_BOARD_STATUS:
             board = decode_board_status(data)
-            extra = "  mode=%s test=%s work=%s" % (
-                board.get("current_mode"), board.get("test_status"),
-                board.get("work_mode"))
+            signature = (board.get("current_mode"), board.get("test_status"),
+                         board.get("work_mode"))
+            if signature == self.board_seen:
+                self.board_skipped += 1
+                return
+            self.board_seen = signature
+            extra = "  mode=%s test=%s work=%s" % signature
         elif len(data) == 4:
             extra = "  = %.4f" % struct.unpack(">f", data)[0]
         elif len(data) == 2:
@@ -518,6 +527,9 @@ class SessionLog:
                     % (name, len(data), data.hex(" ").upper(), extra))
 
     def close(self):
+        if self.board_skipped:
+            self._write("###", "TM_BOARD_STATUS без изменений: %d строк скрыто"
+                        % self.board_skipped)
         self._write("###", "итого: нажатий %d, TX %d, RX %d"
                     % (self.count["action"], self.count["tx"],
                        self.count["rx"]))
