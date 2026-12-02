@@ -981,6 +981,11 @@ static int NePortRaw(const uint8_t *data, uint16_t len)
    (settings speed / speed_divisor = 30 / 2). */
 #define JOG_SPEED_MM_S  15.0
 
+/* На этом стенде шток едет обратно знаку координаты: кнопка ВВЕРХ (PA6)
+   должна уходить с −DBL_MAX, ВНИЗ (PA7) — с +DBL_MAX. */
+#define JOG_UP_DIR    (-1)
+#define JOG_DOWN_DIR  (+1)
+
 /* «Обнулить» (PA12): обнуление всех показаний F, L, D.
    RESET снимает прежний нуль (показание уходит в «сырое»), CALIBRATION
    замеряет новый по текущему показанию. Пара уходит подряд, без паузы:
@@ -1105,13 +1110,13 @@ void ProcessButtons(void) {
     if (((pressed_A | released_A) & ((1U << 6) | (1U << 7))) != 0U) {
         if ((current_A & (1U << 6)) != 0U) {
             ne_app.hw_cmd = 5;
-            if (ne_app.jog_dir <= 0) {
-                (void)ne_app_jog_start(&ne_app, +1, JOG_SPEED_MM_S);
+            if (ne_app.jog_dir != JOG_UP_DIR) {
+                (void)ne_app_jog_start(&ne_app, JOG_UP_DIR, JOG_SPEED_MM_S);
             }
         } else if ((current_A & (1U << 7)) != 0U) {
             ne_app.hw_cmd = -5;
-            if (ne_app.jog_dir >= 0) {
-                (void)ne_app_jog_start(&ne_app, -1, JOG_SPEED_MM_S);
+            if (ne_app.jog_dir != JOG_DOWN_DIR) {
+                (void)ne_app_jog_start(&ne_app, JOG_DOWN_DIR, JOG_SPEED_MM_S);
             }
         } else {
             ne_app.hw_cmd = 0;
