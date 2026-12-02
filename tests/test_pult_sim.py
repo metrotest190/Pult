@@ -247,8 +247,16 @@ else:
         ui._grip_bottom_open()
         check(not ui.grip_bottom, "захват низ разжимается")
         ui._return_to_zero()
-        codes = [cmd for cmd, _ in decoded(s.tick(9.7))]
-        check(0x000000D6 in codes, "«возврат к 0» отправил удержание 0")
+        frames = decoded(s.tick(9.7))
+        codes = [cmd for cmd, _ in frames]
+        payloads = {cmd: data for cmd, data in frames}
+        check(0x0000100E in codes,
+              "«возврат к 0» отправил ход к координате 0")
+        target = payloads.get(0x0000100E, b"")
+        check(len(target) == 16
+              and struct.unpack(">d", target[:8])[0] == 0.0
+              and struct.unpack(">d", target[8:])[0] > 0.0,
+              "цель возврата — 0.000 мм с ненулевой скоростью")
         ui._reset_null()
         codes = [cmd for cmd, _ in decoded(s.tick(9.8))]
         check(0x02000018 in codes, "сброс нуля отправлен")

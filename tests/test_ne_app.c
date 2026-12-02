@@ -486,7 +486,7 @@ static void test_command_requires_link(void)
     CHECK_EQ(ne_app_start_test(&st), 0);
     CHECK_EQ(ne_app_stop_test(&st), 0);
     CHECK_EQ(ne_app_stop_piston(&st), 0);
-    CHECK_EQ(ne_app_return_to_zero(&st), 0);
+    CHECK_EQ(ne_app_return_to_zero(&st, 15.0), 0);
     CHECK_EQ(ne_app_position_calibration(&st), 0);
     CHECK_EQ(ne_app_position_calibration_reset(&st), 0);
     CHECK_EQ(ne_app_adc_calibration(&st), 0);
@@ -539,17 +539,21 @@ static void test_button_commands(void)
     CHECK_EQ(sent_count, 9);
 }
 
-/* Возврат к 0 — удержание координаты 0.0 (float32 в payload). */
+/* Возврат к 0 — ход к координате 0.0: SET_CONST_DISPLACEMENT_MODE (цель, скорость). */
 static void test_return_to_zero(void)
 {
     reset();
     connect_at(5000u, 0.0f);
     sent_count = 0;
 
-    CHECK_EQ(ne_app_return_to_zero(&st), 1);
-    CHECK_EQ(sent[0].cmd, NE_CMD_SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT);
-    CHECK_EQ(sent[0].data_len, 4u);
-    CHECK(sent_float(0) == 0.0f);
+    CHECK_EQ(ne_app_return_to_zero(&st, 0.0), 0);
+    CHECK_EQ(sent_count, 0);
+
+    CHECK_EQ(ne_app_return_to_zero(&st, 15.0), 1);
+    CHECK_EQ(sent[0].cmd, NE_CMD_SET_CONST_DISPLACEMENT_MODE);
+    CHECK_EQ(sent[0].data_len, 16u);
+    CHECK(ne_get_f64(sent[0].data) == 0.0);
+    CHECK(ne_get_f64(sent[0].data + 8) == 15.0);
 
     CHECK_EQ(ne_app_hold_position(&st, 12.25f), 1);
     CHECK(sent_float(1) == 12.25f);

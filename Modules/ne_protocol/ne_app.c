@@ -452,9 +452,24 @@ int ne_app_hold_position(ne_app_state_t *st, float pos)
                           buf, (uint16_t)sizeof(buf));
 }
 
-int ne_app_return_to_zero(ne_app_state_t *st)
+int ne_app_move_to(ne_app_state_t *st, double pos, double speed)
 {
-    return ne_app_hold_position(st, 0.0f);
+    uint8_t buf[NE_APP_DOUBLE_LEN * 2u];
+
+    if ((st == NULL) || (speed <= 0.0)) {
+        return 0;
+    }
+    /* Как Screen::sendConstDispPositionToHold эталона: конечная координата
+       вместо ±DBL_MAX — стенд едет к ней с заданной скоростью. */
+    ne_put_f64(buf, pos);
+    ne_put_f64(buf + NE_APP_DOUBLE_LEN, speed);
+    return ne_app_command(st, NE_CMD_SET_CONST_DISPLACEMENT_MODE, buf,
+                          (uint16_t)sizeof(buf));
+}
+
+int ne_app_return_to_zero(ne_app_state_t *st, double speed)
+{
+    return ne_app_move_to(st, 0.0, speed);
 }
 
 int ne_app_position_calibration(ne_app_state_t *st)

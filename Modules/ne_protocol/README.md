@@ -97,7 +97,7 @@ pultwithgit) имеют одинаковый формат кадра и обсл
 | ВВЕРХ/ВНИЗ (удержание, 90 мс) | `SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT` `0x000000D6` | — |
 | ВВЕРХ/ВНИЗ (отпускание) | `STOP_PISTON` `0x02000013` | — |
 | ПУСК / СТОП испытания | `REMOTE_CONTROLLER_START_TEST` `0x00100000` / `_STOP_TEST` `0x00100001` | — |
-| ВОЗВРАТ К 0 | `SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT` `0x000000D6` | `float32` = 0.0 |
+| ВОЗВРАТ К 0 | `SET_CONST_DISPLACEMENT_MODE` `0x0000100E` | два `double`: `0.0` и скорость, мм/с |
 | ОБНУЛИТЬ (запись нуля) | по каждой оси `RESET` и сразу за ним `CALIBRATION`: F — `ADC_CALIBRATION_RESET` `0x0200000B` / `ADC_CALIBRATION` `0x02000002`, L — `POSITION_CALIBRATION_RESET` `0x02000018` / `POSITION_CALIBRATION` `0x02000017`, D — `DEFORMATION_CALIBRATION_RESET` `0x0200002D` / `DEFORMATION_CALIBRATION` `0x0200002C` | — |
 
 Каналы экрана L, F, D, T берутся из `TM_SYNC_CHANNELS`

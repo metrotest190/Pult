@@ -312,7 +312,17 @@ class PultWindow:
         self._log("F2: режим предтеста (переключение режима пульта)")
 
     def _return_to_zero(self):
-        self._send(CMD_HOLD_POSITION, struct.pack(">f", 0.0), "возврат к 0")
+        """Ход к координате 0.0: SET_CONST_DISPLACEMENT_MODE (0.0, скорость).
+
+        0xD6 — удержание текущей координаты, стенд по нему не едет; в эталоне
+        ход к координате задаётся этим кадром с конечной целью вместо DBL_MAX.
+        """
+        if self.piston_dir:
+            self._piston_stop()
+        speed = SPEED / SPEED_DIVISOR if SPEED_DIVISOR > 0 else SPEED
+        self._send(CMD_SET_CONST_DISPLACEMENT_MODE,
+                   struct.pack(">dd", 0.0, speed),
+                   "возврат к 0, %.3f мм/с" % speed)
 
     def _set_sample(self):
         self._log("режим установки образца (переключение режима пульта)")

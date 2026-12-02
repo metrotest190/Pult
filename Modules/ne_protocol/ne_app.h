@@ -147,8 +147,20 @@ int ne_app_stop_test(ne_app_state_t *st);
 int ne_app_stop_piston(ne_app_state_t *st);
 /** SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT, payload float. */
 int ne_app_hold_position(ne_app_state_t *st, float pos);
-/** Возврат к нулю: удержание координаты 0.0. */
-int ne_app_return_to_zero(ne_app_state_t *st);
+/**
+ * @brief Ход к координате: SET_CONST_DISPLACEMENT_MODE (координата, скорость).
+ *
+ * Отличие от ne_app_jog_start: вместо ±DBL_MAX уходит конечная координата,
+ * как в Screen::sendConstDispPositionToHold эталона, — стенд едет к ней и
+ * удерживает.
+ *
+ * @param pos    целевая координата, мм
+ * @param speed  скорость, мм/с (> 0)
+ * @return 1 — команда ушла, 0 — нет связи или неверная скорость
+ */
+int ne_app_move_to(ne_app_state_t *st, double pos, double speed);
+/** Возврат к нулю: ход к координате 0.0 со скоростью speed. */
+int ne_app_return_to_zero(ne_app_state_t *st, double speed);
 /** POSITION_CALIBRATION. */
 int ne_app_position_calibration(ne_app_state_t *st);
 /** POSITION_CALIBRATION_RESET (вызывать с ne_app_position_calibration). */
