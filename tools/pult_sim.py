@@ -32,6 +32,13 @@ TX стенда, общий GND, 115200 8N1, без flow control.
 
 Остановка — Ctrl+C (без --ui) или закрытие окна. Код возврата 0 при штатном
 выходе.
+
+Журнал (--log): каждое нажатие в окне, каждый отправленный и принятый кадр
+с расшифровкой каналов L/F/D и режима платы пишутся в файл сразу, строка
+на событие. Удобно записать сессию и разобрать её потом:
+
+    python -X utf8 tools/pult_sim.py -p COM13 --ui -v --log
+    python -X utf8 tools/pult_sim.py -p COM13 --log session.txt
 """
 import argparse
 import struct
@@ -452,6 +459,71 @@ class PultSim:
                 return
 
 
+class SessionLog:
+    """Журнал сессии: нажатия и обмен, одна строка на событие, сразу на диск."""
+
+    def __init__(self, path):
+        self.path = path
+        self.file = open(path, "w", encoding="utf-8", newline="\n")
+        self.started = time.monotonic()
+        self.count = {"action": 0, "tx": 0, "rx": 0}
+
+    def _write(self, tag, text):
+        self.file.write("%s %8.2f %-3s %s\n"
+                        % (time.strftime("%H:%M:%S"),
+                           time.monotonic() - self.started, tag, text))
+        self.file.flush()
+
+    def note(self, text):
+        """Служебная строка: заголовок, связь, итог."""
+        self._write("###", text)
+
+    def action(self, text):
+        """Нажатие кнопки в окне (и прочие действия оператора)."""
+        self.count["action"] += 1
+        self._write("UI", text)
+
+    def tx(self, payload):
+        """Отправленный кадр (с префиксом FF FF)."""
+        parsed = parse(payload[2:]) if payload[:2] == PREAMBLE else None
+        if parsed is None:
+            self._write("TX?", payload.hex(" ").upper())
+            return
+        cmd, data, _end = parsed
+        self.count["tx"] += 1
+        self._write("TX", "%-40s cmd=0x%08X len=%-3d %s"
+                    % (NAMES.get(cmd, "0x%08X" % cmd), cmd, len(data),
+                       data.hex(" ").upper()))
+
+    def rx(self, cmd, data, name):
+        """Принятый кадр: телеметрия расшифровывается в L/F/D и режим."""
+        self.count["rx"] += 1
+        extra = ""
+        if cmd == TM_SYNC_CHANNELS:
+            ch = decode_channels(data)
+            extra = "  L=%.3f F=%.3f D=%.3f t=%s" % (
+                ch.get("position", float("nan")),
+                ch.get("strain", float("nan")),
+                ch.get("deformation", float("nan")), ch.get("time"))
+        elif cmd == TM_BOARD_STATUS:
+            board = decode_board_status(data)
+            extra = "  mode=%s test=%s work=%s" % (
+                board.get("current_mode"), board.get("test_status"),
+                board.get("work_mode"))
+        elif len(data) == 4:
+            extra = "  = %.4f" % struct.unpack(">f", data)[0]
+        elif len(data) == 2:
+            extra = "  = %d" % struct.unpack(">h", data)[0]
+        self._write("RX", "%-40s len=%-3d %s%s"
+                    % (name, len(data), data.hex(" ").upper(), extra))
+
+    def close(self):
+        self._write("###", "итого: нажатий %d, TX %d, RX %d"
+                    % (self.count["action"], self.count["tx"],
+                       self.count["rx"]))
+        self.file.close()
+
+
 def parse_send(text):
     """'0x02000017' или '0x00000049:41480000' -> (cmd, data)."""
     cmd_text, _, hex_text = text.partition(":")
@@ -468,10 +540,11 @@ def parse_send(text):
     return cmd, data
 
 
-def run_ui(sim, port, demo=False):
+def run_ui(sim, port, demo=False, log=None):
     """Окно с экраном и кнопками (tools/pult_ui.py); обмен — в цикле tkinter.
 
     port=None с demo=True — встроенный стенд вместо оборудования.
+    log — SessionLog: нажатия и обмен пишутся в файл.
     """
     import tkinter as tk
     try:
@@ -482,6 +555,8 @@ def run_ui(sim, port, demo=False):
     root = tk.Tk()
     ui = PultWindow(root, sim)
     sim.on_event = ui.on_event
+    if log is not None:
+        ui.on_action = log.action
     bench = DemoBench() if demo else None
 
     def pump():
@@ -489,17 +564,26 @@ def run_ui(sim, port, demo=False):
         if port is not None:
             waiting = port.in_waiting
             if waiting:
-                for cmd, data, _name in sim.feed(port.read(waiting), now):
+                for cmd, data, name in sim.feed(port.read(waiting), now):
+                    if log is not None:
+                        log.rx(cmd, data, name)
                     ui.handle_frame(cmd, data)
         outgoing = sim.tick(now)
         if port is not None:
             for payload in outgoing:
+                if log is not None:
+                    log.tx(payload)
                 port.write(payload)
             port.flush()
         else:
+            if log is not None:
+                for payload in outgoing:
+                    log.tx(payload)
             replies = bench.step(now, outgoing)
             if replies:
-                for cmd, data, _name in sim.feed(b"".join(replies), now):
+                for cmd, data, name in sim.feed(b"".join(replies), now):
+                    if log is not None:
+                        log.rx(cmd, data, name)
                     ui.handle_frame(cmd, data)
         root.after(10, pump)
 
@@ -507,6 +591,8 @@ def run_ui(sim, port, demo=False):
     try:
         root.mainloop()
     finally:
+        if log is not None:
+            log.close()
         if port is not None:
             port.close()
     return 0
@@ -540,6 +626,10 @@ def main():
                     help="печатать каждый отправленный кадр")
     ap.add_argument("-q", "--quiet", action="store_true",
                     help="только ответы стенда")
+    ap.add_argument("--log", nargs="?", const="pult_log.txt", default=None,
+                    metavar="FILE",
+                    help="журнал нажатий и обмена в файл "
+                         "(без имени — pult_log.txt)")
     args = ap.parse_args()
 
     version = args.version & 0xFFFF
@@ -552,12 +642,19 @@ def main():
             print("%-44s %s" % (name, packet.hex(" ").upper()))
         return 0
 
+    session = None
+    if args.log:
+        session = SessionLog(args.log)
+        session.note("pult_sim: версия 0x%04X, порт %s, %d 8N1"
+                     % (version, args.port or "—", args.baud))
+        print("журнал: %s" % args.log)
+
     if args.demo:
         print("демо-стенд: оборудование не нужно, закрыть окно — конец работы")
         sim = PultSim(version=version, start_delay=args.start_delay,
                       handshake_period=args.handshake, repeat_delay=args.repeat,
                       disconnect_time=args.disconnect, on_event=None)
-        return run_ui(sim, None, demo=True)
+        return run_ui(sim, None, demo=True, log=session)
 
     if not args.port:
         sys.exit("нужен --port (или --hex — напечатать кадры, "
@@ -599,7 +696,7 @@ def main():
         sys.exit("не открыть %s: %s" % (args.port, exc))
 
     if args.ui:
-        return run_ui(sim, port)
+        return run_ui(sim, port, log=session)
 
     print(stamp() + "имитатор пульта на %s, %d 8N1; остановка — Ctrl+C"
           % (args.port, args.baud))
@@ -608,16 +705,22 @@ def main():
             now = time.monotonic()
             waiting = port.in_waiting
             if waiting:
-                for cmd, data, _name in sim.feed(port.read(waiting), now):
+                for cmd, data, name in sim.feed(port.read(waiting), now):
+                    if session is not None:
+                        session.rx(cmd, data, name)
                     if cmd not in TELEMETRY:
                         print(stamp() + "rx " + describe(cmd, data))
             for payload in sim.tick(now):
+                if session is not None:
+                    session.tx(payload)
                 port.write(payload)
             port.flush()
             time.sleep(0.01)
     except KeyboardInterrupt:
         print("\n" + stamp() + "остановлено")
     finally:
+        if session is not None:
+            session.close()
         port.close()
     return 0
 

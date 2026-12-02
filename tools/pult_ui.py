@@ -91,6 +91,8 @@ class PultWindow:
         self.root = root
         self.sim = sim
         self.started = time.monotonic()
+        # Колбэк журнала: pult_sim.SessionLog.action (может быть None).
+        self.on_action = None
 
         self.values = {name: None for name, _unit, _title in CHANNELS}
         self.history = {name: deque(maxlen=HISTORY_LEN)
@@ -529,3 +531,7 @@ class PultWindow:
             self.log.delete("1.0", "100.0")
         self.log.see("end")
         self.log.configure(state="disabled")
+        # В файл журнала — только действия оператора; кадры rx/tx пишет
+        # pult_sim.SessionLog с расшифровкой, дублировать их не нужно.
+        if self.on_action is not None and not text.startswith(("rx ", "tx ")):
+            self.on_action(text)

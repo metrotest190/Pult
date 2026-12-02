@@ -174,6 +174,28 @@ check(s.zero_readings() is False, "без связи «обнулить» нич
 check(s.tick(1.1) == [] and s.tick(2.2) == [],
       "и калибровка не уходит")
 
+print("\n== 9c. журнал сессии ==")
+import tempfile
+log_path = os.path.join(tempfile.gettempdir(), "pult_sim_log_test.txt")
+journal = sim.SessionLog(log_path)
+journal.note("тест")
+journal.action("→ ОБНУЛИТЬ")
+journal.tx(sim.PREAMBLE + sim.frame(sim.CMD_POSITION_CALIBRATION))
+journal.rx(sim.TM_SYNC_CHANNELS, sim.demo_channels(1.5, 2.5, 0.5, 7),
+           "TM_SYNC_CHANNELS")
+journal.close()
+with open(log_path, "r", encoding="utf-8") as handle:
+    lines = handle.read().splitlines()
+os.remove(log_path)
+check(any(" UI " in line and "ОБНУЛИТЬ" in line for line in lines),
+      "нажатие записано в журнал")
+check(any(" TX " in line and "POSITION_CALIBRATION" in line for line in lines),
+      "отправленный кадр записан")
+check(any(" RX " in line and "L=1.500" in line for line in lines),
+      "телеметрия расшифрована в журнале")
+check("итого" in lines[-1] and "нажатий 1" in lines[-1],
+      "в конце журнала итог")
+
 print("\n== 10. разбор телеметрии для экрана ==")
 channels = bytes([2]) + struct.pack(">H", 1) \
     + bytes([0x01, 0x00]) + struct.pack(">f", 12.5) \
