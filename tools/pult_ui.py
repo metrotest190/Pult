@@ -228,7 +228,7 @@ class PultWindow:
 
         self._button(frame, "ПУСК", self._start_test, row=0, column=0)
         self._button(frame, "СТОП", self._stop_test, row=0, column=1)
-        self._button(frame, "СБРОС НУЛЯ", self._reset_null, row=0, column=2)
+        self._button(frame, "ОБНУЛИТЬ", self._reset_null, row=0, column=2)
         self._button(frame, "F1", self._mode_test, row=0, column=3)
         self.move_up_button = self._hold_button(frame, "▲ ВВЕРХ", 1,
                                                 row=1, column=0)
