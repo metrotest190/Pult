@@ -13,9 +13,8 @@
     СТОП           REMOTE_CONTROLLER_STOP_TEST   0x00100001
     F1             режим теста (как f1_key в StateControl)
     F2             режим предтеста (как f2_key)
-    ВОЗВРАТ К 0    SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT 0x000000D6
-                   (payload — 0.0, float32)
-    УСТАНОВКА 0    POSITION_CALIBRATION 0x02000017
+    ВОЗВРАТ К 0    SET_CONST_DISPLACEMENT_MODE 0x0000100E
+                   (два double: 0.0 и скорость, мм/с)
     ОБНУЛИТЬ       F, L, D: RESET и сразу CALIBRATION по каждой оси
                    (ADC 0x0200000B→02, POSITION 0x02000018→17,
                    DEFORMATION 0x0200002D→2C) — как в прошивке, без паузы
@@ -69,8 +68,6 @@ CMD_STOP_TEST = 0x00100001
 CMD_EMERGENCY_STOP = 0x02000001
 CMD_STOP_PISTON = 0x02000013
 CMD_HOLD_POSITION = 0x000000D6
-CMD_POSITION_CAL = 0x02000017
-CMD_POSITION_CAL_RESET = 0x02000018
 CMD_SET_CONST_DISPLACEMENT_MODE = 0x0000100E
 
 # Настройки движения из src/main.cpp эталона (settings_vals).
@@ -257,7 +254,6 @@ class PultWindow:
             frame, "ЗАХВАТ НИЗ РАЗЖАТЬ", self._grip_bottom_open, row=2, column=3)
         self._button(frame, "ВОЗВРАТ К 0", self._return_to_zero, row=3, column=0)
         self._button(frame, "УСТАНОВКА ОБРАЗЦА", self._set_sample, row=3, column=1)
-        self._button(frame, "УСТАНОВКА 0", self._set_zero, row=3, column=2)
 
     def _hold_button(self, parent, text, direction, row, column):
         """Кнопка движения штока: ход на нажатии, стоп на отпускании."""
@@ -326,9 +322,6 @@ class PultWindow:
 
     def _set_sample(self):
         self._log("режим установки образца (переключение режима пульта)")
-
-    def _set_zero(self):
-        self._send(CMD_POSITION_CAL, note="установка 0")
 
     def _reset_null(self):
         """«Обнулить»: F, L, D — RESET и сразу CALIBRATION по каждой оси.
