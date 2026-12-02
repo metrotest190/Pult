@@ -73,9 +73,9 @@ CMD_SET_CONST_DISPLACEMENT_MODE = 0x0000100E
 # Настройки движения из src/main.cpp эталона (settings_vals).
 SPEED = 30.0                # speed, мм/с
 SPEED_DIVISOR = 2.0         # speed_divisor: во сколько раз медленнее ход кнопкой
-# На этом стенде шток едет обратно знаку координаты: ВВЕРХ (+1) должен уходить
-# с −DBL_MAX, ВНИЗ (−1) — с +DBL_MAX. Поэтому piston_direction = −1 (кнопки
-# ВВЕРХ/ВНИЗ поменялись местами по действию).
+# Знак хода станка — то же, что NE_APP_PISTON_DIRECTION в прошивке
+# (Modules/ne_protocol/ne_app.h). На этом стенде шток едет обратно знаку
+# координаты, поэтому −1: ВВЕРХ уходит с −DBL_MAX, ВНИЗ — с +DBL_MAX.
 PISTON_DIRECTION = -1       # piston_direction
 MAIN_PISTON_DIRECTION = 1   # main_piston_direction; в эталоне по умолчанию 0 —
                             # тогда Traverse::moveTraverse не шлёт движение

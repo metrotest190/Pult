@@ -93,7 +93,7 @@ pultwithgit) имеют одинаковый формат кадра и обсл
 
 | Действие | Команда | Payload |
 |---|---|---|
-| ВВЕРХ/ВНИЗ (нажатие) | `SET_CONST_DISPLACEMENT_MODE` `0x0000100E` | два `double`: `±DBL_MAX` и скорость, мм/с |
+| ВВЕРХ/ВНИЗ (нажатие) | `SET_CONST_DISPLACEMENT_MODE` `0x0000100E` | два `double`: `±DBL_MAX` и скорость, мм/с; знак станка — `NE_APP_PISTON_DIRECTION` в `ne_app.h` (в окне имитатора — `PISTON_DIRECTION` в `tools/pult_ui.py`) |
 | ВВЕРХ/ВНИЗ (удержание, 90 мс) | `SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT` `0x000000D6` | — |
 | ВВЕРХ/ВНИЗ (отпускание) | `STOP_PISTON` `0x02000013` | — |
 | ПУСК / СТОП испытания | `REMOTE_CONTROLLER_START_TEST` `0x00100000` / `_STOP_TEST` `0x00100001` | — |

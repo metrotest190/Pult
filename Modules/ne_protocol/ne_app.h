@@ -175,12 +175,26 @@ int ne_app_deformation_calibration(ne_app_state_t *st);
 int ne_app_deformation_calibration_reset(ne_app_state_t *st);
 
 /**
+ * Знак хода штока — единое место на всю прошивку (аналог piston_direction
+ * в эталоне; в окне имитатора — PISTON_DIRECTION в tools/pult_ui.py).
+ *
+ * +1 — ВВЕРХ уходит с +DBL_MAX, −1 — с −DBL_MAX. На стенде шток едет
+ * обратно знаку координаты, поэтому здесь −1. Менять только этот флаг
+ * (например, -DNE_APP_PISTON_DIRECTION=1 при сборке): кнопки передают лишь
+ * логическое направление, +1 — вверх, −1 — вниз.
+ */
+#ifndef NE_APP_PISTON_DIRECTION
+#define NE_APP_PISTON_DIRECTION (-1)
+#endif
+
+/**
  * @brief Начать ход штока кнопкой (как Traverse::moveUpSlow/moveDownSlow).
  *
- * Отправляет SET_CONST_DISPLACEMENT_MODE (±DBL_MAX, speed) и сразу
- * удержание; дальше ne_app_tick() повторяет удержание каждые 90 мс.
+ * Отправляет SET_CONST_DISPLACEMENT_MODE (±DBL_MAX с учётом
+ * NE_APP_PISTON_DIRECTION, speed) и сразу удержание; дальше ne_app_tick()
+ * повторяет удержание каждые 90 мс.
  *
- * @param dir    +1 — вверх, -1 — вниз
+ * @param dir    +1 — вверх, -1 — вниз (логическое направление)
  * @param speed  скорость, мм/с (уже делённая на speed_divisor)
  * @return 1 — команда ушла, 0 — нет связи
  */

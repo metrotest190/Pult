@@ -512,8 +512,9 @@ int ne_app_jog_start(ne_app_state_t *st, int dir, double speed)
     if (!st->linked) {
         return 0;
     }
-    /* Как Traverse::moveUpSlow/moveDownSlow: координата — ±DBL_MAX. */
-    ne_put_f64(buf, (dir > 0) ? DBL_MAX : -DBL_MAX);
+    /* Как Traverse::moveUpSlow/moveDownSlow: координата — ±DBL_MAX;
+       знак станка (piston_direction эталона) — в NE_APP_PISTON_DIRECTION. */
+    ne_put_f64(buf, ((dir > 0) ? DBL_MAX : -DBL_MAX) * NE_APP_PISTON_DIRECTION);
     ne_put_f64(buf + NE_APP_DOUBLE_LEN, speed);
     if (!ne_app_command(st, NE_CMD_SET_CONST_DISPLACEMENT_MODE, buf,
                         (uint16_t)sizeof(buf))) {

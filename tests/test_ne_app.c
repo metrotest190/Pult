@@ -572,7 +572,7 @@ static void test_jog(void)
     CHECK_EQ(sent_count, 2);                 /* режим + удержание сразу */
     CHECK_EQ(sent[0].cmd, NE_CMD_SET_CONST_DISPLACEMENT_MODE);
     CHECK_EQ(sent[0].data_len, 16u);
-    CHECK(ne_get_f64(sent[0].data) == DBL_MAX);
+    CHECK(ne_get_f64(sent[0].data) == DBL_MAX * NE_APP_PISTON_DIRECTION);
     CHECK(ne_get_f64(sent[0].data + 8) == 15.0);
     CHECK_EQ(sent[1].cmd, NE_CMD_SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT);
     CHECK_EQ(sent[1].data_len, 0u);
@@ -602,7 +602,8 @@ static void test_jog(void)
     CHECK_EQ(sent_count, 1);
 }
 
-/* Вниз — отрицательный DBL_MAX, направление меняется на ходу. */
+/* Вниз — обратный знак DBL_MAX, направление меняется на ходу.
+   Знак станка — NE_APP_PISTON_DIRECTION, поэтому ждём DBL_MAX * флаг. */
 static void test_jog_direction(void)
 {
     reset();
@@ -610,12 +611,12 @@ static void test_jog_direction(void)
 
     sent_count = 0;
     CHECK_EQ(ne_app_jog_start(&st, -1, 15.0), 1);
-    CHECK(ne_get_f64(sent[0].data) == -DBL_MAX);
+    CHECK(ne_get_f64(sent[0].data) == -DBL_MAX * NE_APP_PISTON_DIRECTION);
     CHECK_EQ(st.jog_dir, -1);
 
     sent_count = 0;
     CHECK_EQ(ne_app_jog_start(&st, +1, 7.5), 1);
-    CHECK(ne_get_f64(sent[0].data) == DBL_MAX);
+    CHECK(ne_get_f64(sent[0].data) == DBL_MAX * NE_APP_PISTON_DIRECTION);
     CHECK(ne_get_f64(sent[0].data + 8) == 7.5);
     CHECK_EQ(st.jog_dir, 1);
 }
