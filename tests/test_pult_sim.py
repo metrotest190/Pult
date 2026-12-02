@@ -151,6 +151,31 @@ check(codes and codes[0] == 0x00100000, "команда кнопки ушла р
 s.feed(tm(), 9.7)
 check(s.tick(10.0) == [], "команда кнопки не повторяется в очереди")
 
+print("\n== 9b. «Обнулить»: F, L, D — RESET сразу, CALIBRATION через 1 с ==")
+s = make()
+s.tick(0.0)
+s.feed(tm(), 9.5)
+s.tick(9.6)
+check(s.zero_readings(9.7) is True, "со связью «обнулить» принято")
+codes = [cmd for cmd, _ in decoded(s.tick(9.8))]
+check(codes == [sim.CMD_ADC_CALIBRATION_RESET,
+                sim.CMD_POSITION_CALIBRATION_RESET,
+                sim.CMD_DEFORMATION_CALIBRATION_RESET],
+      "сразу ушли RESET для F, L и D")
+check(s.tick(10.6) == [], "до 1 с калибровки не шлются")
+codes = [cmd for cmd, _ in decoded(s.tick(10.8))]
+check(codes == [sim.CMD_ADC_CALIBRATION,
+                sim.CMD_POSITION_CALIBRATION,
+                sim.CMD_DEFORMATION_CALIBRATION],
+      "через 1 с ушли CALIBRATION для F, L и D")
+check(not ({cmd for cmd, _ in decoded(s.tick(12.9))} & {sim.CMD_ADC_CALIBRATION, sim.CMD_POSITION_CALIBRATION, sim.CMD_DEFORMATION_CALIBRATION}), "калибровки не повторяются")
+
+s = make()
+s.tick(0.0)
+check(s.zero_readings(1.0) is False, "без связи «обнулить» ничего не шлёт")
+check(s.tick(1.1) == [] and s.tick(2.2) == [],
+      "и калибровка по таймеру не уходит")
+
 print("\n== 10. разбор телеметрии для экрана ==")
 channels = bytes([2]) + struct.pack(">H", 1) \
     + bytes([0x01, 0x00]) + struct.pack(">f", 12.5) \
@@ -251,6 +276,37 @@ check(channels.get("position") is not None and 0.0 <= channels["position"] <= 50
       "в телеметрии живое перемещение (треугольник 0..50)")
 check(set(channels) >= {"position", "strain", "deformation", "time"},
       "в каналах есть L, F, D и время")
+
+print("\n== 13. демо-стенд: «обнулить» обнуляет F, L и D ==")
+bench = sim.DemoBench()
+shown = {}
+
+
+def bench_step(now, cmds=()):
+    """Шаг стенда: команды в кадрах, телеметрия -> shown (L, F, D)."""
+    packets = [sim.PREAMBLE + sim.frame(cmd) for cmd in cmds]
+    for packet in bench.step(now, packets):
+        parsed = sim.parse(packet)
+        if parsed and parsed[0] == sim.TM_SYNC_CHANNELS:
+            shown.update(sim.decode_channels(parsed[1]))
+
+
+bench_step(0.0)
+bench_step(1.0)
+check(shown["position"] > 0 and shown["strain"] > 0,
+      "до обнуления L и F не нулевые")
+bench_step(1.1, [sim.CMD_ADC_CALIBRATION_RESET,
+                 sim.CMD_POSITION_CALIBRATION_RESET,
+                 sim.CMD_DEFORMATION_CALIBRATION_RESET])
+bench_step(1.2, [sim.CMD_ADC_CALIBRATION,
+                 sim.CMD_POSITION_CALIBRATION,
+                 sim.CMD_DEFORMATION_CALIBRATION])
+check(abs(shown["position"]) < 1e-6 and abs(shown["strain"]) < 1e-6
+      and abs(shown["deformation"]) < 1e-6,
+      "после калибровки L, F и D на экране = 0")
+bench_step(1.3, [sim.CMD_ADC_CALIBRATION_RESET])
+bench_step(1.35, [])
+check(shown["strain"] > 0, "RESET возвращает сырое F (смещение снято)")
 
 print("\nИтог: %d проверок, провалов %d" % (checks, failed))
 sys.exit(1 if failed else 0)

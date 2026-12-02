@@ -16,8 +16,9 @@
     ВОЗВРАТ К 0    SET_CONST_DISP_POSITION_TO_HOLD_WITH_ACCEPT 0x000000D6
                    (payload — 0.0, float32)
     УСТАНОВКА 0    POSITION_CALIBRATION 0x02000017
-    СБРОС НУЛЯ     POSITION_CALIBRATION_RESET    0x02000018,
-                   через 1 с POSITION_CALIBRATION 0x02000017 (sendNullDisplacementPos)
+    ОБНУЛИТЬ       F, L, D: RESET сразу (ADC 0x0200000B, POSITION 0x02000018,
+                   DEFORMATION 0x0200002D), через 1 с CALIBRATION
+                   (0x02000002 / 0x02000017 / 0x0200002C) — как в прошивке
     ЗАХВАТЫ        аппаратные кнопки пульта: «сжать»/«разжать», в обмен не идут
     ВВЕРХ          up_key:   медленный ход штока вверх (Traverse::moveUpSlow)
     ВНИЗ           down_key: медленный ход штока вниз (Traverse::moveDownSlow)
@@ -318,10 +319,19 @@ class PultWindow:
         self._send(CMD_POSITION_CAL, note="установка 0")
 
     def _reset_null(self):
-        # sendNullDisplacementPos(): сброс нуля, затем калибровка через 1 с.
-        self._send(CMD_POSITION_CAL_RESET, note="нуль перемещения")
-        self.root.after(1000, lambda: self._send(CMD_POSITION_CAL,
-                                                 note="калибровка"))
+        """«Обнулить»: F, L, D — RESET сразу, CALIBRATION через 1 с.
+
+        Расписание живёт в pult_sim.PultSim.zero_readings(), чтобы имитатор
+        повторял прошивку и проверялся тестами без окна.
+        """
+        if not self.sim.zero_readings(time.monotonic()):
+            self._log("→ обнуление F, L, D — нет связи, команды не отправлены")
+            return
+        for reset_cmd, cal_cmd in pult_sim.ZERO_CHANNELS:
+            self._log("→ %s (сброс нуля)"
+                      % pult_sim.NAMES.get(reset_cmd, "0x%08X" % reset_cmd))
+            self._log("   через 1 с %s (калибровка)"
+                      % pult_sim.NAMES.get(cal_cmd, "0x%08X" % cal_cmd))
 
     def _grip_top_close(self):
         self.grip_top = True

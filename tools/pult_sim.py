@@ -78,6 +78,36 @@ FIRST_MSG = [
     (0x04010002, b"", "GET_CONTROLLER_BOARD_TYPE"),
 ]
 
+# Кнопка «Обнулить»: по каждой оси сначала RESET (сброс прежнего смещения
+# нуля), через ZERO_CALIBRATION_DELAY — CALIBRATION (замер нового нуля по
+# текущему показанию). Стенд для силы делает это в Task::ADC_CALIBRATION:
+# ADC_CALIBRATION_RESET обнуляет ADCNullOffset, ADC_CALIBRATION ставит задачу.
+CMD_ADC_CALIBRATION = 0x02000002
+CMD_ADC_CALIBRATION_RESET = 0x0200000B
+CMD_POSITION_CALIBRATION = 0x02000017
+CMD_POSITION_CALIBRATION_RESET = 0x02000018
+CMD_DEFORMATION_CALIBRATION = 0x0200002C
+CMD_DEFORMATION_CALIBRATION_RESET = 0x0200002D
+
+# (RESET, CALIBRATION) по каналам F, L, D — ровно как в прошивке пульта.
+ZERO_CHANNELS = (
+    (CMD_ADC_CALIBRATION_RESET, CMD_ADC_CALIBRATION),
+    (CMD_POSITION_CALIBRATION_RESET, CMD_POSITION_CALIBRATION),
+    (CMD_DEFORMATION_CALIBRATION_RESET, CMD_DEFORMATION_CALIBRATION),
+)
+ZERO_CALIBRATION_DELAY = 1.0
+
+# Какой канал обнуляет команда: подсказка для демо-стенда.
+ZERO_CHANNEL_OF = {
+    CMD_ADC_CALIBRATION: "strain",
+    CMD_ADC_CALIBRATION_RESET: "strain",
+    CMD_POSITION_CALIBRATION: "position",
+    CMD_POSITION_CALIBRATION_RESET: "position",
+    CMD_DEFORMATION_CALIBRATION: "deformation",
+    CMD_DEFORMATION_CALIBRATION_RESET: "deformation",
+}
+ZERO_RESET_CMDS = frozenset(reset_cmd for reset_cmd, _cal_cmd in ZERO_CHANNELS)
+
 NAMES = {cmd: name for cmd, _, name in FIRST_MSG}
 NAMES.update({
     TM_BOARD_STATUS: "TM_BOARD_STATUS",
@@ -90,6 +120,10 @@ NAMES.update({
     0x02000001: "EMERGENCY_STOP",
     0x02000017: "POSITION_CALIBRATION",
     0x02000018: "POSITION_CALIBRATION_RESET",
+    CMD_ADC_CALIBRATION: "ADC_CALIBRATION",
+    CMD_ADC_CALIBRATION_RESET: "ADC_CALIBRATION_RESET",
+    CMD_DEFORMATION_CALIBRATION: "DEFORMATION_CALIBRATION",
+    CMD_DEFORMATION_CALIBRATION_RESET: "DEFORMATION_CALIBRATION_RESET",
 })
 
 
@@ -201,6 +235,9 @@ class DemoBench:
         self.started = None
         self.next_telemetry = 0.0
         self.next_board = 0.0
+        # Нуль каналов: на экран идёт raw - offset. RESET обнуляет offset,
+        # CALIBRATION запоминает текущее raw как новый нуль (ADCNullOffset).
+        self.offsets = {"position": 0.0, "strain": 0.0, "deformation": 0.0}
 
     def step(self, now, outgoing):
         """Принять отправленные имитатором кадры, вернуть кадры стенда."""
@@ -209,11 +246,25 @@ class DemoBench:
         elapsed = now - self.started
         frames = []
 
+        # Треугольник 0..50 мм: имитатор показывает живой график.
+        phase = elapsed % 10.0
+        raw = {
+            "position": phase * 5.0 if phase < 5.0 else (10.0 - phase) * 5.0,
+        }
+        raw["strain"] = raw["position"] * 2.0
+        raw["deformation"] = raw["position"] * 0.1
+
         for packet in outgoing:
             parsed = parse(packet[2:]) if packet[:2] == PREAMBLE else None
             if parsed is None:
                 continue
             cmd, _data, _end = parsed
+            if cmd in ZERO_CHANNEL_OF:
+                name = ZERO_CHANNEL_OF[cmd]
+                # RESET снимает смещение (показание возвращается к сырому),
+                # CALIBRATION замеряет текущее сырое значение как нуль.
+                self.offsets[name] = 0.0 if cmd in ZERO_RESET_CMDS else raw[name]
+                continue
             if cmd not in DEMO_ANSWERS:
                 continue
             value = DEMO_ANSWERS[cmd]
@@ -222,11 +273,10 @@ class DemoBench:
 
         if now >= self.next_telemetry:
             self.next_telemetry = now + self.telemetry_period
-            # Треугольник 0..50 мм: имитатор показывает живой график.
-            phase = elapsed % 10.0
-            position = phase * 5.0 if phase < 5.0 else (10.0 - phase) * 5.0
+            shown = {name: raw[name] - self.offsets[name] for name in raw}
             frames.append(frame(TM_SYNC_CHANNELS, demo_channels(
-                position, position * 2.0, position * 0.1, elapsed)))
+                shown["position"], shown["strain"], shown["deformation"],
+                elapsed)))
 
         if now >= self.next_board:
             self.next_board = now + self.board_period
@@ -275,6 +325,7 @@ class PultSim:
         self.next_handshake = None
         self.next_batch = None
         self.last_telemetry = None
+        self.zero_cal_at = None      # когда слать CALIBRATION после «Обнулить»
 
     # -- события --------------------------------------------------------
     def _event(self, kind, **fields):
@@ -307,12 +358,18 @@ class PultSim:
             self.linked = False
             self.pending = []
             self.next_batch = None
+            self.zero_cal_at = None
             # В эталоне таймер рукопожатия не сбрасывается на связи, поэтому
             # после разрыва FF FF уходит сразу, а дальше снова раз в 5 с.
             self.next_handshake = now
             return []
 
         out = []
+
+        if self.zero_cal_at is not None and now >= self.zero_cal_at:
+            self.zero_cal_at = None
+            for _reset_cmd, cal_cmd in ZERO_CHANNELS:
+                self.command(cal_cmd)
 
         if self.scripted_left:
             for cmd, data in self.scripted_left:
@@ -343,6 +400,22 @@ class PultSim:
             return False
         self.outbox.append((cmd, data))
         return True
+
+    def zero_readings(self, now=None):
+        """«Обнулить»: F, L, D — три RESET сразу, CALIBRATION через 1 с.
+
+        Повторяет прошивку (PA12): по каждой оси RESET сбрасывает прежнее
+        смещение нуля, CALIBRATION замеряет новое по текущему показанию.
+        Без связи команды не уходят — возвращается False (как SendExt).
+        """
+        if now is None:
+            now = time.monotonic()
+        sent = False
+        for reset_cmd, _cal_cmd in ZERO_CHANNELS:
+            sent = self.command(reset_cmd) or sent
+        if sent:
+            self.zero_cal_at = now + ZERO_CALIBRATION_DELAY
+        return sent
 
     # -- приём ----------------------------------------------------------
     def feed(self, chunk, now):
