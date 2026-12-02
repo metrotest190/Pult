@@ -185,7 +185,6 @@ static int NePortSend(uint16_t version, ne_cmd_t cmd,
                       const uint8_t *data, uint16_t data_len);
 static int NePortRaw(const uint8_t *data, uint16_t len);
 static void NeRequestZeroCalibration(void);
-static void NeZeroCalibrationTick(void);
 static void NeToggleTest(void);
 extern void intToStr(int num, char* str);
 extern void uart_send_char(char ch);
@@ -394,7 +393,6 @@ void SwitchTechnology_Logic(void) {
     ProcessButtons();
     ne_port_poll();
     ne_app_tick(&ne_app, HAL_GetTick());
-    NeZeroCalibrationTick();
     ProcessTjcRx();
     TrackForcePeak();   /* фиксация L/D при максимуме силы — до отрисовки */
 
@@ -984,42 +982,30 @@ static int NePortRaw(const uint8_t *data, uint16_t len)
 #define JOG_SPEED_MM_S  15.0
 
 /* «Обнулить» (PA12): обнуление всех показаний F, L, D.
-   Эталон (DataExchangeThread::sendNullDisplacementPos) сбрасывает нуль
-   перемещения и через 1 с калибрует его. Стенд так же обнуляет силу
-   (Task::ADC_CALIBRATION) и деформацию, поэтому по кнопке уходит по каждой
-   оси пара «RESET, затем через 1 с CALIBRATION»:
+   RESET снимает прежний нуль (показание уходит в «сырое»), CALIBRATION
+   замеряет новый по текущему показанию. Пара уходит подряд, без паузы:
+   проверено на стенде, что с паузой 1 с (как sendNullDisplacementPos
+   эталона) в линии успевает пройти телеметрия с сырым L, и на экране
+   остаётся неверное перемещение, если кадр калибровки теряется.
      F — ADC_CALIBRATION_RESET / ADC_CALIBRATION,
      L — POSITION_CALIBRATION_RESET / POSITION_CALIBRATION,
-     D — DEFORMATION_CALIBRATION_RESET / DEFORMATION_CALIBRATION.
-   RESET сбрасывает прежнее смещение нуля, CALIBRATION замеряет новое по
-   текущему показанию — все три канала на экране становятся нулевыми. */
-static uint32_t zero_cal_at;
-
+     D — DEFORMATION_CALIBRATION_RESET / DEFORMATION_CALIBRATION. */
 static void NeRequestZeroCalibration(void)
 {
-    uint8_t sent = 0u;
+    const uint8_t adc_ok = (uint8_t)ne_app_adc_calibration_reset(&ne_app);
+    const uint8_t pos_ok = (uint8_t)ne_app_position_calibration_reset(&ne_app);
+    const uint8_t def_ok = (uint8_t)ne_app_deformation_calibration_reset(&ne_app);
 
-    if (ne_app_adc_calibration_reset(&ne_app)) {
-        sent = 1u;
+    if (!adc_ok && !pos_ok && !def_ok) {
+        return;                     /* нет связи — калибровать нечего */
     }
-    if (ne_app_position_calibration_reset(&ne_app)) {
-        sent = 1u;
-    }
-    if (ne_app_deformation_calibration_reset(&ne_app)) {
-        sent = 1u;
-    }
-    if (sent) {
-        zero_cal_at = HAL_GetTick() + 1000u;
-    }
-}
-
-static void NeZeroCalibrationTick(void)
-{
-    if ((zero_cal_at != 0u) &&
-        ((int32_t)(HAL_GetTick() - zero_cal_at) >= 0)) {
-        zero_cal_at = 0u;
+    if (adc_ok) {
         (void)ne_app_adc_calibration(&ne_app);
+    }
+    if (pos_ok) {
         (void)ne_app_position_calibration(&ne_app);
+    }
+    if (def_ok) {
         (void)ne_app_deformation_calibration(&ne_app);
     }
 }

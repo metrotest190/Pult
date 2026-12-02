@@ -78,9 +78,10 @@ FIRST_MSG = [
     (0x04010002, b"", "GET_CONTROLLER_BOARD_TYPE"),
 ]
 
-# Кнопка «Обнулить»: по каждой оси сначала RESET (сброс прежнего смещения
-# нуля), через ZERO_CALIBRATION_DELAY — CALIBRATION (замер нового нуля по
-# текущему показанию). Стенд для силы делает это в Task::ADC_CALIBRATION:
+# Кнопка «Обнулить»: по каждой оси RESET (сброс прежнего смещения нуля) и
+# сразу за ним CALIBRATION (замер нового нуля по текущему показанию). Паузы
+# нет: проверено на стенде — с паузой 1 с на экране успевает появиться
+# «сырое» L. Стенд для силы делает это в Task::ADC_CALIBRATION:
 # ADC_CALIBRATION_RESET обнуляет ADCNullOffset, ADC_CALIBRATION ставит задачу.
 CMD_ADC_CALIBRATION = 0x02000002
 CMD_ADC_CALIBRATION_RESET = 0x0200000B
@@ -95,7 +96,6 @@ ZERO_CHANNELS = (
     (CMD_POSITION_CALIBRATION_RESET, CMD_POSITION_CALIBRATION),
     (CMD_DEFORMATION_CALIBRATION_RESET, CMD_DEFORMATION_CALIBRATION),
 )
-ZERO_CALIBRATION_DELAY = 1.0
 
 # Какой канал обнуляет команда: подсказка для демо-стенда.
 ZERO_CHANNEL_OF = {
@@ -325,7 +325,6 @@ class PultSim:
         self.next_handshake = None
         self.next_batch = None
         self.last_telemetry = None
-        self.zero_cal_at = None      # когда слать CALIBRATION после «Обнулить»
 
     # -- события --------------------------------------------------------
     def _event(self, kind, **fields):
@@ -358,18 +357,12 @@ class PultSim:
             self.linked = False
             self.pending = []
             self.next_batch = None
-            self.zero_cal_at = None
             # В эталоне таймер рукопожатия не сбрасывается на связи, поэтому
             # после разрыва FF FF уходит сразу, а дальше снова раз в 5 с.
             self.next_handshake = now
             return []
 
         out = []
-
-        if self.zero_cal_at is not None and now >= self.zero_cal_at:
-            self.zero_cal_at = None
-            for _reset_cmd, cal_cmd in ZERO_CHANNELS:
-                self.command(cal_cmd)
 
         if self.scripted_left:
             for cmd, data in self.scripted_left:
@@ -401,21 +394,21 @@ class PultSim:
         self.outbox.append((cmd, data))
         return True
 
-    def zero_readings(self, now=None):
-        """«Обнулить»: F, L, D — три RESET сразу, CALIBRATION через 1 с.
+    def zero_readings(self):
+        """«Обнулить»: F, L, D — RESET и сразу за ним CALIBRATION.
 
-        Повторяет прошивку (PA12): по каждой оси RESET сбрасывает прежнее
-        смещение нуля, CALIBRATION замеряет новое по текущему показанию.
+        Повторяет прошивку (PA12): RESET снимает прежний нуль, CALIBRATION
+        замеряет новый по текущему показанию. Паузы между ними нет, иначе
+        стенд успевает показать на экране «сырое» L.
         Без связи команды не уходят — возвращается False (как SendExt).
         """
-        if now is None:
-            now = time.monotonic()
-        sent = False
-        for reset_cmd, _cal_cmd in ZERO_CHANNELS:
-            sent = self.command(reset_cmd) or sent
-        if sent:
-            self.zero_cal_at = now + ZERO_CALIBRATION_DELAY
-        return sent
+        resets = [self.command(reset_cmd) for reset_cmd, _cal in ZERO_CHANNELS]
+        if not any(resets):
+            return False
+        for (reset_cmd, cal_cmd), ok in zip(ZERO_CHANNELS, resets):
+            if ok:
+                self.command(cal_cmd)
+        return True
 
     # -- приём ----------------------------------------------------------
     def feed(self, chunk, now):

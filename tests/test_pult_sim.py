@@ -151,30 +151,28 @@ check(codes and codes[0] == 0x00100000, "команда кнопки ушла р
 s.feed(tm(), 9.7)
 check(s.tick(10.0) == [], "команда кнопки не повторяется в очереди")
 
-print("\n== 9b. «Обнулить»: F, L, D — RESET сразу, CALIBRATION через 1 с ==")
+print("\n== 9b. «Обнулить»: F, L, D — RESET и сразу CALIBRATION ==")
 s = make()
 s.tick(0.0)
 s.feed(tm(), 9.5)
 s.tick(9.6)
-check(s.zero_readings(9.7) is True, "со связью «обнулить» принято")
+check(s.zero_readings() is True, "со связью «обнулить» принято")
 codes = [cmd for cmd, _ in decoded(s.tick(9.8))]
 check(codes == [sim.CMD_ADC_CALIBRATION_RESET,
                 sim.CMD_POSITION_CALIBRATION_RESET,
-                sim.CMD_DEFORMATION_CALIBRATION_RESET],
-      "сразу ушли RESET для F, L и D")
-check(s.tick(10.6) == [], "до 1 с калибровки не шлются")
-codes = [cmd for cmd, _ in decoded(s.tick(10.8))]
-check(codes == [sim.CMD_ADC_CALIBRATION,
+                sim.CMD_DEFORMATION_CALIBRATION_RESET,
+                sim.CMD_ADC_CALIBRATION,
                 sim.CMD_POSITION_CALIBRATION,
                 sim.CMD_DEFORMATION_CALIBRATION],
-      "через 1 с ушли CALIBRATION для F, L и D")
+      "RESET и CALIBRATION для F, L и D ушли подряд, без паузы")
+check(s.tick(10.0) == [], "повторов обнуления нет")
 check(not ({cmd for cmd, _ in decoded(s.tick(12.9))} & {sim.CMD_ADC_CALIBRATION, sim.CMD_POSITION_CALIBRATION, sim.CMD_DEFORMATION_CALIBRATION}), "калибровки не повторяются")
 
 s = make()
 s.tick(0.0)
-check(s.zero_readings(1.0) is False, "без связи «обнулить» ничего не шлёт")
+check(s.zero_readings() is False, "без связи «обнулить» ничего не шлёт")
 check(s.tick(1.1) == [] and s.tick(2.2) == [],
-      "и калибровка по таймеру не уходит")
+      "и калибровка не уходит")
 
 print("\n== 10. разбор телеметрии для экрана ==")
 channels = bytes([2]) + struct.pack(">H", 1) \
