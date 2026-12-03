@@ -37,6 +37,10 @@ tools/hmi_fw/
 *.log
 pult_log.txt
 gen_log.txt
+pult_log_wifi.txt
 
 # Личный клиент Vireonix (не относится к пульту)
 vireonix_client.py
+
+# Дамп исходной прошивки ESP-01S (1 МБ) — локальный, в репозиторий не идёт
+tools/esp01s/*.bin
