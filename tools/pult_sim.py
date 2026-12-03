@@ -25,6 +25,7 @@ TX стенда, общий GND, 115200 8N1, без flow control.
     python -X utf8 tools/pult_sim.py -p COM5 -v          # каждый кадр
     python -X utf8 tools/pult_sim.py --hex              # пачка кадрами, без порта
     python -X utf8 tools/pult_sim.py -p COM5 --send 0x02000017 --send 0x02000018
+    python -X utf8 tools/pult_sim.py -H 192.168.18.13 --ui --log   # через Wi-Fi (ESP-01S)
 
 С --ui открывается окно (tools/pult_ui.py) с экраном пульта: четыре канала
 (L, F, D, T) из телеметрии TM_SYNC_CHANNELS, график выбранного канала,
@@ -41,6 +42,7 @@ TX стенда, общий GND, 115200 8N1, без flow control.
     python -X utf8 tools/pult_sim.py -p COM13 --log session.txt
 """
 import argparse
+import socket
 import struct
 import sys
 import time
@@ -552,6 +554,50 @@ def parse_send(text):
     return cmd, data
 
 
+class TcpLink:
+    """TCP-мост ESP-01S вместо COM-порта: тот же мини-интерфейс, что у pyserial."""
+
+    def __init__(self, host, port, timeout=3.0):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.setblocking(False)
+        self._buf = b""
+
+    def _pump(self):
+        try:
+            chunk = self.sock.recv(4096)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            return
+        if chunk:
+            self._buf += chunk
+
+    @property
+    def in_waiting(self):
+        self._pump()
+        return len(self._buf)
+
+    def read(self, size):
+        self._pump()
+        data, self._buf = self._buf[:size], self._buf[size:]
+        return data
+
+    def write(self, data):
+        try:
+            self.sock.sendall(data)
+        except OSError:
+            pass
+
+    def flush(self):
+        pass
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 def run_ui(sim, port, demo=False, log=None):
     """Окно с экраном и кнопками (tools/pult_ui.py); обмен — в цикле tkinter.
 
@@ -615,6 +661,10 @@ def main():
         description="Имитатор пульта по эталону pultwithgit (UART, 115200 8N1)")
     ap.add_argument("-p", "--port", help="COM-порт, например COM5")
     ap.add_argument("-b", "--baud", type=int, default=115200)
+    ap.add_argument("-H", "--host",
+                    help="адрес ESP-01S: обмен по TCP-мосту вместо COM-порта")
+    ap.add_argument("--tcp-port", type=int, default=5000,
+                    help="порт моста ESP-01S (по умолчанию 5000)")
     ap.add_argument("--version", type=lambda s: int(s, 0), default=DEFAULT_VERSION,
                     help="версия протокола в кадрах (по умолчанию 0x0002)")
     ap.add_argument("--start-delay", type=float, default=4.0,
@@ -668,13 +718,9 @@ def main():
                       disconnect_time=args.disconnect, on_event=None)
         return run_ui(sim, None, demo=True, log=session)
 
-    if not args.port:
-        sys.exit("нужен --port (или --hex — напечатать кадры, "
+    if not args.port and not args.host:
+        sys.exit("нужен --port или --host (или --hex — напечатать кадры, "
                  "--demo — окно без оборудования)")
-    try:
-        import serial
-    except ImportError:
-        sys.exit("нет pyserial: python -m pip install pyserial")
 
     start = time.monotonic()
 
@@ -701,11 +747,22 @@ def main():
                   scripted=[parse_send(s) for s in args.send],
                   on_event=None if args.ui else on_event)
 
-    try:
-        port = serial.Serial(args.port, args.baud, timeout=0,
-                             rtscts=False, dsrdtr=False)
-    except Exception as exc:
-        sys.exit("не открыть %s: %s" % (args.port, exc))
+    if args.host:
+        try:
+            port = TcpLink(args.host, args.tcp_port)
+        except OSError as exc:
+            sys.exit("не подключиться к %s:%d: %s"
+                     % (args.host, args.tcp_port, exc))
+    else:
+        try:
+            import serial
+        except ImportError:
+            sys.exit("нет pyserial: python -m pip install pyserial")
+        try:
+            port = serial.Serial(args.port, args.baud, timeout=0,
+                                 rtscts=False, dsrdtr=False)
+        except Exception as exc:
+            sys.exit("не открыть %s: %s" % (args.port, exc))
 
     if args.ui:
         return run_ui(sim, port, log=session)
