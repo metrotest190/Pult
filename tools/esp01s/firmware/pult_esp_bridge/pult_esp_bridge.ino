@@ -50,10 +50,35 @@ const char *sta_pass = "888855552222";
 #define BRIDGE_PORT 5000
 #define LINK_BAUD   115200               // скорость USART1 пульта
 #define LOG_BAUD    74880                // GPIO2, второй USB-TTL
+#define LOG_TX_HEX  0                    // 1 - печатать каждый кадр в hex (медленно)
 
 WiFiServer httpServer(HTTP_PORT);
 WiFiServer bridgeServer(BRIDGE_PORT);
 WiFiClient bridge;
+// Принятый клиент моста. Отдельно от WiFiClient: его operator bool
+// становится ложным сразу после разрыва, по нему разрыв не отличить от "клиента нет".
+bool bridgeActive = false;
+
+// HTTP обслуживается неблокирующе: главный цикл не ждёт окончания запроса.
+WiFiClient httpClient;
+char httpRequest[512];
+uint16_t httpRequestLen = 0;
+uint32_t httpRequestStarted = 0;
+
+// Motion watchdog: движение разрешено только при свежем heartbeat.
+#define MOTION_HEARTBEAT_MS  600UL
+#define HTTP_REQUEST_TIMEOUT_MS 200UL
+bool motionWatchdogActive = false;
+int motionWatchdogDirection = 0;
+uint32_t motionWatchdogDeadline = 0;
+
+// TCP-движение: клиент на 5000 не шлёт heartbeat, поэтому движение,
+// начатое TCP-кадром, снимается по обрыву соединения (см. loop()).
+bool tcpMotionActive = false;
+
+// STA reconnect выполняется из loop(), без блокирующего ожидания в setup().
+#define STA_RECONNECT_INTERVAL_MS 10000UL
+uint32_t nextStaReconnect = 0;
 
 // --- коды команд из Modules/ne_protocol/ne_commands.h -------------
 // ВНИМАНИЕ: NE_CMD_SET_HW_CMD (0x46) движением не управляет — ne_app.c только
@@ -115,11 +140,13 @@ void ne_send(uint32_t cmd, const uint8_t *data, uint16_t len) {
   buf[n++] = (uint8_t)crc;
 
   Serial.write(buf, n);  // UART0 -> шина
-  Serial.flush();
+  Serial.flush();        // дождаться окончания кадра (~3 мс), важно для /zero
 
-  Serial1.print("TX ");  // GPIO2, 74880 - отладка
+#if LOG_TX_HEX
+  Serial1.print("TX ");  // GPIO2, 74880 - только при отладке
   for (size_t i = 0; i < n; i++) Serial1.printf("%02X", buf[i]);
   Serial1.println();
+#endif
 }
 
 // --- телеметрия с шины ---------------------------------------------
@@ -129,8 +156,12 @@ float readL = 0.0f, readF = 0.0f, readD = 0.0f;
 bool readValid = false;
 unsigned long readStamp = 0;
 
-uint8_t frameBuf[200];  // шапка 10 + данные до 185 + CRC 4
-uint16_t frameLen = 0;
+// Общий разборщик кадров ne_protocol: отдельные буферы для шины и TCP-клиента,
+// одинаковые шапка/границы/версия/CRC; различается только обработчик кадра.
+uint8_t busFrameBuf[200];  // шапка 10 + данные до 185 + CRC 4
+uint16_t busFrameLen = 0;
+uint8_t tcpFrameBuf[200];
+uint16_t tcpFrameLen = 0;
 
 uint32_t u32be(const uint8_t *p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -154,6 +185,33 @@ uint8_t formatSize(uint8_t fmt) {
     case 0x04: case 0x08: return 2;
     default: return 1;
   }
+}
+
+// Прогнать байт b через буфер buf/len; на цельном кадре с верным CRC вызвать
+// onFrame(cmd, data, dataLen). Один проход - те же проверки для шины и для TCP.
+void feedFrame(uint8_t *buf, uint16_t &len, uint8_t b,
+               void (*onFrame)(uint32_t, const uint8_t *, uint16_t)) {
+  if (len == 0 && b != 0xA5) return;
+  if (len == 1 && b != 0x5A) {  // стартовое слово не сложилось
+    len = (b == 0xA5) ? 1 : 0;
+    return;
+  }
+  buf[len++] = b;
+  if (len < 10) return;
+
+  uint16_t ver = ((uint16_t)buf[2] << 8) | buf[3];
+  uint16_t dataLen = ((uint16_t)buf[8] << 8) | buf[9];
+  if (ver == 0 || dataLen > 185) {  // чужой формат шапки - начинаем заново
+    len = 0;
+    return;
+  }
+  uint16_t total = 14 + dataLen;
+  if (len < total) return;
+
+  if (crc32_zlib(buf, 10 + dataLen) == u32be(buf + 10 + dataLen)) {
+    onFrame(u32be(buf + 4), buf + 10, dataLen);
+  }
+  len = 0;
 }
 
 void handleFrame(uint32_t cmd, const uint8_t *d, uint16_t len) {
@@ -180,29 +238,25 @@ void handleFrame(uint32_t cmd, const uint8_t *d, uint16_t len) {
 }
 
 void parseByte(uint8_t b) {
-  if (frameLen == 0 && b != 0xA5) return;
-  if (frameLen == 1 && b != 0x5A) {  // стартовое слово не сложилось
-    frameLen = (b == 0xA5) ? 1 : 0;
-    return;
-  }
-  frameBuf[frameLen++] = b;
-  if (frameLen < 10) return;
+  feedFrame(busFrameBuf, busFrameLen, b, handleFrame);  // шина -> телеметрия
+}
 
-  uint16_t ver = ((uint16_t)frameBuf[2] << 8) | frameBuf[3];
-  uint16_t len = ((uint16_t)frameBuf[8] << 8) | frameBuf[9];
-  if (ver == 0 || len > 185) {  // чужой формат шапки - начинаем заново
-    frameLen = 0;
-    return;
+// Кадры, которые клиент TCP шлёт в шину: нужен только номер команды, чтобы
+// взвести/снять сторож движения на TCP-пути. Разбор — общим feedFrame().
+void handleTcpCommand(uint32_t cmd, const uint8_t *d, uint16_t len) {
+  (void)d;
+  (void)len;
+  if (cmd == NE_CMD_SET_CONST_DISPLACEMENT_MODE) {
+    tcpMotionActive = true;
+    Serial1.println("tcp: движение взведено");
+  } else if (cmd == NE_CMD_STOP_PISTON) {
+    tcpMotionActive = false;
+    Serial1.println("tcp: стоп от клиента");
   }
-  uint16_t total = 14 + len;
-  if (frameLen < total) return;
+}
 
-  if (crc32_zlib(frameBuf, 10 + len) != u32be(frameBuf + 10 + len)) {
-    frameLen = 0;
-    return;
-  }
-  handleFrame(u32be(frameBuf + 4), frameBuf + 10, len);
-  frameLen = 0;
+void parseTcpByte(uint8_t b) {
+  feedFrame(tcpFrameBuf, tcpFrameLen, b, handleTcpCommand);  // TCP -> сторож
 }
 
 // --- прозрачный мост TCP <-> UART ---------------------------------
@@ -212,14 +266,19 @@ void parseByte(uint8_t b) {
 void pumpBus() {
   while (Serial.available()) {
     uint8_t b = (uint8_t)Serial.read();
-    if (bridge) bridge.write(b);
+    if (bridgeActive) bridge.write(b);  // bridgeActive, а не bridge: после обрыва клиент уже мёртв
     parseByte(b);
   }
 }
 
-// Дождаться паузы на шине перед своей передачей, иначе кадр наложится
-// на кадр пульта (он тоже мастер на линии). quiet_ms тишины или max_ms
-// ожидания; байты шины при этом не теряются.
+// Дождаться короткой паузы на шине перед своей передачей, иначе кадр
+// наложится на кадр пульта (он тоже мастер на линии). Кадр телеметрии
+// ~60 байт на 115200 длится ~5 мс, поэтому тишины 3 мс и максимума 20 мс
+// достаточно, чтобы не наложиться, и это всё ещё быстро для кнопки.
+#define WIFI_CMD_BUS_QUIET_MS  3
+#define WIFI_CMD_BUS_MAX_MS    20
+
+// quiet_ms тишины или max_ms ожидания; байты шины при этом не теряются.
 void waitBusIdle(uint16_t quiet_ms, uint16_t max_ms) {
   unsigned long start = millis();
   unsigned long last = millis();
@@ -251,13 +310,42 @@ void send_target(double target) {
   uint8_t data[16];
   put_f64(data, target);
   put_f64(data + 8, MOVE_SPEED);
-  waitBusIdle(4, 25);
+  waitBusIdle(WIFI_CMD_BUS_QUIET_MS, WIFI_CMD_BUS_MAX_MS);
   ne_send(NE_CMD_SET_CONST_DISPLACEMENT_MODE, data, 16);
 }
 
 void send_cmd(uint32_t cmd) {
-  waitBusIdle(4, 25);
+  waitBusIdle(WIFI_CMD_BUS_QUIET_MS, WIFI_CMD_BUS_MAX_MS);
   ne_send(cmd, NULL, 0);
+}
+
+void stopMotionWatchdog() {
+  if (!motionWatchdogActive) return;
+  motionWatchdogActive = false;
+  motionWatchdogDirection = 0;
+  send_cmd(NE_CMD_STOP_PISTON);
+}
+
+void armMotionWatchdog(int direction) {
+  motionWatchdogActive = true;
+  motionWatchdogDirection = direction;
+  motionWatchdogDeadline = millis() + MOTION_HEARTBEAT_MS;
+}
+
+void refreshMotionWatchdog(int direction) {
+  if (!motionWatchdogActive || motionWatchdogDirection != direction) {
+    send_target(direction > 0 ? -DBL_MAX : DBL_MAX);
+    armMotionWatchdog(direction);
+  } else {
+    motionWatchdogDeadline = millis() + MOTION_HEARTBEAT_MS;
+  }
+}
+
+void serviceMotionWatchdog() {
+  if (motionWatchdogActive &&
+      (int32_t)(millis() - motionWatchdogDeadline) >= 0) {
+    stopMotionWatchdog();
+  }
 }
 
 // «Обнулить» как в pult_ui: по каждой оси RESET и сразу CALIBRATION.
@@ -311,10 +399,25 @@ button:active{filter:brightness(1.35)}
 <button class=warn id=bCal>ОБНУЛИТЬ F L D</button>
 </div>
 <script>
-var link=document.getElementById('link'),guard=null;
-function cmd(p){fetch(p,{cache:'no-store'}).catch(function(){});}
-function release(){clearTimeout(guard);guard=null;cmd('/hw?c=0');}
-function hold(d){cmd('/hw?c='+d);clearTimeout(guard);guard=setTimeout(release,20000);}
+var link=document.getElementById('link'),guard=null,heartbeat=null,currentDir=0;
+function cmd(p){return fetch(p,{cache:'no-store'}).catch(function(){});}
+// Один heartbeat в полёте: иначе запросы копятся в очереди ESP и STOP
+// при отпускании ждёт за ними — шток едет лишние миллиметры.
+function beat(){
+  if(!currentDir)return;
+  cmd('/hw?c='+currentDir).then(function(){
+    if(currentDir)heartbeat=setTimeout(beat,120);
+  });
+}
+function release(){
+  clearTimeout(guard);guard=null;clearTimeout(heartbeat);heartbeat=null;
+  currentDir=0;cmd('/hw?c=0');
+}
+function hold(d){
+  release();currentDir=d;cmd('/hw?c='+d);
+  heartbeat=setTimeout(beat,120);
+  guard=setTimeout(release,20000);
+}
 Array.prototype.forEach.call(document.querySelectorAll('[data-move]'),function(b){
   var d=b.getAttribute('data-move');
   b.addEventListener('pointerdown',function(e){e.preventDefault();hold(d);});
@@ -347,18 +450,23 @@ function poll(){
 poll();
 </script></body></html>)HTML";
 
+// Шапка ответа одна для текста и для страницы.
+void sendHeaders(WiFiClient &client, const char *contentType, size_t len) {
+  client.print("HTTP/1.1 200 OK\r\nContent-Type: ");
+  client.print(contentType);
+  client.print("\r\nCache-Control: no-store\r\nContent-Length: ");
+  client.print((unsigned long)len);
+  client.print("\r\nConnection: close\r\n\r\n");
+}
+
 // Нажатие = ход, отпускание = СТОП: без JS-события кнопка шлёт одну команду.
 void sendText(WiFiClient &client, const String &body) {
-  client.print("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n");
-  client.print("Cache-Control: no-store\r\nContent-Length: " + String(body.length()) + "\r\n");
-  client.print("Connection: close\r\n\r\n");
+  sendHeaders(client, "text/plain; charset=utf-8", body.length());
   client.print(body);
 }
 
 void sendPage(WiFiClient &client) {
-  client.print("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n");
-  client.print("Cache-Control: no-store\r\nContent-Length: " + String(strlen_P(PAGE)) + "\r\n");
-  client.print("Connection: close\r\n\r\n");
+  sendHeaders(client, "text/html; charset=utf-8", strlen_P(PAGE));
   client.print(FPSTR(PAGE));
 }
 
@@ -368,42 +476,27 @@ int paramC(const String &req) {
   return (p > 0) ? req.substring(p + 2).toInt() : 0;
 }
 
-void handleHttp(WiFiClient &client) {
-  client.setNoDelay(true);  // без Nagle: ответ уходит сразу, а не через 200 мс
-  // Читаем запрос до пустой строки и сразу действуем: каждая лишняя
-  // миллисекунда здесь - задержка кнопки СТОП. Если заголовок не пришёл
-  // за 300 мс, работаем с тем, что есть.
-  // Ждём до 1 с: при плохом Wi-Fi первые байты запроса приходят позже.
-  // Команду это не тормозит — как только пришла пустая строка, выходим.
-  String req;
-  unsigned long start = millis();
-  while (millis() - start < 1000 && req.indexOf("\r\n\r\n") < 0) {
-    int avail = client.available();
-    if (avail > 0) {
-      while (avail-- > 0 && client.available()) req += (char)client.read();
-    } else {
-      delay(1);
-    }
-  }
-  if (req.length() == 0) return;
-
+void handleHttpRequest(WiFiClient &client, const String &req) {
   if (req.startsWith("GET /hw")) {
     int value = paramC(req);
     if (value == 0) {
-      send_cmd(NE_CMD_STOP_PISTON);
+      stopMotionWatchdog();
       sendText(client, "stop");
     } else {
-      send_target(value > 0 ? -DBL_MAX : DBL_MAX);
+      refreshMotionWatchdog(value > 0 ? 1 : -1);
       sendText(client, value > 0 ? "up" : "down");
     }
   } else if (req.startsWith("GET /test")) {
     bool on = paramC(req) != 0;
+    if (!on) stopMotionWatchdog();
     send_cmd(on ? NE_CMD_START_TEST : NE_CMD_STOP_TEST);
     sendText(client, on ? "start" : "stop");
   } else if (req.startsWith("GET /zero")) {
+    stopMotionWatchdog();
     send_target(0.0);
     sendText(client, "zero");
   } else if (req.startsWith("GET /cal")) {
+    stopMotionWatchdog();
     send_zero();
     sendText(client, "zeroed");
   } else if (req.startsWith("GET /data")) {
@@ -425,6 +518,58 @@ void handleHttp(WiFiClient &client) {
   }
 }
 
+void resetHttpClient() {
+  if (httpClient) httpClient.stop();
+  httpRequestLen = 0;
+  httpRequest[0] = '\0';
+}
+
+bool httpRequestComplete() {
+  return httpRequestLen >= 4 &&
+         httpRequest[httpRequestLen - 4] == '\r' &&
+         httpRequest[httpRequestLen - 3] == '\n' &&
+         httpRequest[httpRequestLen - 2] == '\r' &&
+         httpRequest[httpRequestLen - 1] == '\n';
+}
+
+void serviceHttp() {
+  if (!httpClient.connected()) {  // у по умолчанию созданного клиента connected() == false
+    resetHttpClient();
+    WiFiClient c = httpServer.available();
+    if (c) {
+      httpClient = c;
+      httpClient.setNoDelay(true);
+      httpRequestStarted = millis();
+    }
+    return;
+  }
+
+  while (httpClient.available() && httpRequestLen < sizeof(httpRequest) - 1) {
+    httpRequest[httpRequestLen++] = (char)httpClient.read();
+    httpRequest[httpRequestLen] = '\0';
+    if (httpRequestComplete()) {
+      handleHttpRequest(httpClient, String(httpRequest));
+      resetHttpClient();
+      return;
+    }
+  }
+
+  if (httpRequestLen >= sizeof(httpRequest) - 1 ||
+      (uint32_t)(millis() - httpRequestStarted) >= HTTP_REQUEST_TIMEOUT_MS) {
+    resetHttpClient();
+  }
+}
+
+void serviceWifiReconnect() {
+  if (sta_ssid[0] == '\0' || WiFi.status() == WL_CONNECTED) return;
+  if ((int32_t)(millis() - nextStaReconnect) < 0) return;
+
+  WiFi.disconnect();
+  WiFi.begin(sta_ssid, sta_pass);
+  nextStaReconnect = millis() + STA_RECONNECT_INTERVAL_MS;
+  Serial1.println("STA reconnect...");
+}
+
 // --- мост и цикл ----------------------------------------------------
 void setup() {
   Serial.begin(LINK_BAUD);   // UART0 -> шина
@@ -443,19 +588,7 @@ void setup() {
     WiFi.begin(sta_ssid, sta_pass);
     Serial1.print("подключение к ");
     Serial1.println(sta_ssid);
-    for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) {
-      delay(500);
-      Serial1.print(".");
-    }
-    Serial1.println();
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial1.print("STA ok, http://");
-      Serial1.print(WiFi.localIP());
-      Serial1.print("  мост tcp ");
-      Serial1.println(BRIDGE_PORT);
-    } else {
-      Serial1.println("STA НЕ ПОДКЛЮЧЕНО: проверь SSID, пароль и что сеть 2.4 ГГц");
-    }
+    nextStaReconnect = millis() + STA_RECONNECT_INTERVAL_MS;
   }
 
   httpServer.setNoDelay(true);
@@ -466,18 +599,36 @@ void setup() {
 }
 
 void loop() {
+  serviceMotionWatchdog();
+  serviceWifiReconnect();
+
+  // Обрыв клиента моста: остановить движение, начатое TCP-командой.
+  if (bridgeActive && !bridge.connected()) {
+    Serial1.println("мост: клиент отключился");
+    bool wasTcpMotion = tcpMotionActive;
+    tcpMotionActive = false;
+    tcpFrameLen = 0;
+    bridge.stop();
+    bridgeActive = false;
+    stopMotionWatchdog();
+    if (wasTcpMotion) send_cmd(NE_CMD_STOP_PISTON);
+  }
+
   // Новый клиент моста (один за раз: шина всё равно полудуплексная).
-  if (!bridge || !bridge.connected()) {
+  if (!bridgeActive) {
     WiFiClient c = bridgeServer.available();
     if (c) {
       bridge.stop();  // старый клиент, если он был
       bridge = c;
       bridge.setNoDelay(true);
+      bridgeActive = true;
+      tcpMotionActive = false;
+      tcpFrameLen = 0;
       Serial1.println("мост: клиент подключён");
     }
   }
 
-  if (bridge && bridge.connected()) {
+  if (bridgeActive && bridge.connected()) {
     pumpBus();
 
     int avail = bridge.available();
@@ -485,25 +636,18 @@ void loop() {
       uint8_t buf[128];
       int n = bridge.read(buf, avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail);
       if (n > 0) {
-        waitBusIdle(4, 25);
+        for (int i = 0; i < n; i++) parseTcpByte(buf[i]);
+        waitBusIdle(WIFI_CMD_BUS_QUIET_MS, WIFI_CMD_BUS_MAX_MS);
         Serial.write(buf, (size_t)n);
         Serial.flush();
         Serial1.printf("-> bus %d байт\n", n);
       }
     }
 
-    if (!bridge.connected()) {
-      Serial1.println("мост: клиент отключился");
-      bridge.stop();
-    }
     return;  // пока идёт сессия с ПК, HTTP не обслуживаем
   }
 
   pumpBus();
 
-  WiFiClient client = httpServer.available();
-  if (client) {
-    handleHttp(client);
-    client.stop();
-  }
+  serviceHttp();
 }
