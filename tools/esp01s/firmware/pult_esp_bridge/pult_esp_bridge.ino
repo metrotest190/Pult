@@ -29,6 +29,11 @@
  * Пока к порту 5000 подключён клиент, HTTP-страница не обслуживается:
  * мост отдаёт весь цикл шине, чтобы не терять байты.
  *
+ * Слежение за силой (GET /force?c=1, кнопка «СЛЕЖЕНИЕ F»): пока стенд стоит,
+ * рост F от нуля запускает ход в сторону, снимающую силу, и шток едет, пока
+ * F не вернётся к нулю. Ручные кнопки, /zero, /cal и TCP-клиент выключают
+ * этот режим; /force?d=1|-1 меняет сторону для F > нуля без перепрошивки.
+ *
  * Programming: GPIO0 замкнуть на GND, подать питание, прошить esptool.
  * После прошивки GPIO0 от GND отсоединить.
  */
@@ -75,6 +80,33 @@ uint32_t motionWatchdogDeadline = 0;
 // TCP-движение: клиент на 5000 не шлёт heartbeat, поэтому движение,
 // начатое TCP-кадром, снимается по обрыву соединения (см. loop()).
 bool tcpMotionActive = false;
+
+// --- слежение за силой F --------------------------------------------
+// Пока стенд обездвижен, рост силы от нуля запускает ход в сторону,
+// снимающую силу; ход идёт, пока F не вернётся к нулю. Ноль силы —
+// значение F в покое, оно медленно подтягивается к текущему, чтобы
+// медленный дрейф датчика не запускал движение.
+//   FORCE_POS_DIRECTION: куда ехать при F больше нуля. 1 = вверх
+//   (-DBL_MAX, как кнопка «ВВЕРХ»), -1 = вниз (+DBL_MAX).
+//   При F меньше нуля направление противоположное.
+#define FORCE_POS_DIRECTION   1
+#define FORCE_TRIGGER_N       0.003f  // рост силы, при котором начинается ход, Н
+#define FORCE_RELEASE_N       0.0015f // возврат силы к нулю, при котором ход стоп, Н
+                                      // (обязан быть меньше порога запуска)
+#define FORCE_BASELINE_ALPHA  0.10f   // подстройка нуля силы в покое, доля за шаг
+#define FORCE_BASELINE_MS     100UL   // шаг подстройки нуля (цикл крутится намного быстрее)
+#define FORCE_HEARTBEAT_MS    250UL   // перевзвод сторожа без кадров на шину
+#define FORCE_MAX_RUN_MS      20000UL // предохранитель от бесконечного хода
+#define FORCE_SETTLE_MS       500UL   // пауза после стопа перед новым запуском
+bool forceMode = false;
+int forcePosDirection = FORCE_POS_DIRECTION;  // можно поменять на ходу: /force?d=-1
+bool forceHaveBaseline = false;
+int forceDir = 0;
+float forceBaseline = 0.0f;
+uint32_t forceStartStamp = 0;
+uint32_t forceBeatStamp = 0;
+uint32_t forceResumeAt = 0;
+uint32_t forceBaselineStamp = 0;
 
 // STA reconnect выполняется из loop(), без блокирующего ожидания в setup().
 #define STA_RECONNECT_INTERVAL_MS 10000UL
@@ -348,6 +380,89 @@ void serviceMotionWatchdog() {
   }
 }
 
+// --- слежение за силой F --------------------------------------------
+
+// Остановить ход по силе и принять текущее F за новый ноль: после
+// возврата силы шток не должен тут же поехать обратно.
+void forceStop(const char *reason) {
+  if (!forceDir) return;
+  forceDir = 0;
+  stopMotionWatchdog();
+  forceBaseline = readF;
+  forceResumeAt = millis() + FORCE_SETTLE_MS;
+  Serial1.print("сила: стоп, ");
+  Serial1.println(reason);
+}
+
+void forceOff(const char *reason) {
+  forceStop("выключение");
+  if (!forceMode) return;
+  forceMode = false;
+  forceHaveBaseline = false;
+  Serial1.print("сила: режим выключен, ");
+  Serial1.println(reason);
+}
+
+// Вызывается каждый цикл: пока стенд стоит — следит за ростом F, пока
+// едет по силе — держит сторож свежим (без кадров на шину) и ловит
+// возврат силы к нулю.
+void serviceForce() {
+  if (!forceMode) return;
+
+  if (!readValid || (unsigned long)(millis() - readStamp) > 2000) {
+    if (forceDir) forceStop("нет телеметрии");
+    forceHaveBaseline = false;
+    return;
+  }
+
+  if (!forceHaveBaseline) {
+    forceBaseline = readF;
+    forceHaveBaseline = true;
+    return;
+  }
+
+  float delta = readF - forceBaseline;
+
+  if (forceDir) {
+    // F вернулась к нулю — стенд останавливается.
+    if (fabs(delta) <= FORCE_RELEASE_N) { forceStop("F вернулась к нулю"); return; }
+    // Сила перескочила ноль в другую сторону — ход больше её не снимает.
+    if (delta * forceDir < 0 && fabs(delta) >= FORCE_TRIGGER_N) {
+      forceStop("F сменила знак");
+      return;
+    }
+    if ((unsigned long)(millis() - forceStartStamp) > FORCE_MAX_RUN_MS) {
+      forceStop("предел времени хода");
+      return;
+    }
+    if ((unsigned long)(millis() - forceBeatStamp) >= FORCE_HEARTBEAT_MS) {
+      refreshMotionWatchdog(forceDir);  // только продлевает срок, кадр не шлёт
+      forceBeatStamp = millis();
+    }
+    return;
+  }
+
+  // Реагируем только на обездвиженном стенде и не во время ручного хода.
+  if (motionWatchdogActive || tcpMotionActive) return;
+  if ((int32_t)(millis() - forceResumeAt) < 0) return;
+
+  if (fabs(delta) < FORCE_TRIGGER_N) {
+    // Медленный дрейф нуля (~1 с), чтобы шум и прогресс датчика не копились.
+    if ((unsigned long)(millis() - forceBaselineStamp) >= FORCE_BASELINE_MS) {
+      forceBaselineStamp = millis();
+      forceBaseline += delta * FORCE_BASELINE_ALPHA;
+    }
+    return;
+  }
+
+  forceDir = (delta > 0) ? forcePosDirection : -forcePosDirection;
+  forceStartStamp = millis();
+  forceBeatStamp = millis();
+  refreshMotionWatchdog(forceDir);  // отправит цель и взведёт сторож
+  Serial1.printf("сила: %.3f Н (ноль %.3f) -> %s\n", readF, forceBaseline,
+                 forceDir > 0 ? "вверх" : "вниз");
+}
+
 // «Обнулить» как в pult_ui: по каждой оси RESET и сразу CALIBRATION.
 void send_zero() {
   send_cmd(NE_CMD_ADC_CALIBRATION_RESET);
@@ -379,6 +494,7 @@ background:#1d3a44;font-family:inherit;-webkit-user-select:none;user-select:none
 button.stop{background:#7a2626;font-size:17px}
 button.warn{background:#5d2323}
 button.grey{background:#1a2126;padding:13px 4px}
+button.on{background:#39d0c0;color:#04231f}
 button:active{filter:brightness(1.35)}
 </style></head><body>
 <div class=hdr><span>ПУЛЬТ · Wi-Fi</span><span id=link>нет данных</span></div>
@@ -397,9 +513,11 @@ button:active{filter:brightness(1.35)}
 <button class=grey id=bStopTest>СТОП ТЕСТА</button>
 <button class=grey id=bZero>ВОЗВРАТ К 0</button>
 <button class=warn id=bCal>ОБНУЛИТЬ F L D</button>
+<button class=grey id=bForce>СЛЕЖЕНИЕ F</button>
 </div>
 <script>
 var link=document.getElementById('link'),guard=null,heartbeat=null,currentDir=0;
+var fBtn=document.getElementById('bForce'),forceOn=false;
 function cmd(p){return fetch(p,{cache:'no-store'}).catch(function(){});}
 // Один heartbeat в полёте: иначе запросы копятся в очереди ESP и STOP
 // при отпускании ждёт за ними — шток едет лишние миллиметры.
@@ -428,6 +546,16 @@ document.getElementById('bStart').onclick=function(){cmd('/test?c=1');};
 document.getElementById('bStopTest').onclick=function(){cmd('/test?c=0');};
 document.getElementById('bZero').onclick=function(){release();cmd('/zero');};
 document.getElementById('bCal').onclick=function(){cmd('/cal');};
+// Слежение за силой: включается на ESP, страница только показывает состояние.
+fBtn.onclick=function(){
+  var v=!forceOn;forceOn=v;fBtn.classList.toggle('on',v);
+  cmd('/force?c='+(v?1:0));
+};
+function forceState(t){
+  var p=t.trim().split(' ');
+  var v=p[0]==='live'&&p[4]==='1';
+  if(v!==forceOn){forceOn=v;fBtn.classList.toggle('on',v);}
+}
 window.addEventListener('blur',release);
 document.addEventListener('visibilitychange',function(){if(document.hidden)release();});
 function show(t){
@@ -437,6 +565,7 @@ function show(t){
     return;
   }
   link.textContent='связь';link.style.color='#39d0c0';
+  forceState(t);
   document.getElementById('L').textContent=(+p[1]).toFixed(3);
   document.getElementById('F').textContent=(+p[2]).toFixed(3);
   document.getElementById('D').textContent=(+p[3]).toFixed(3);
@@ -479,6 +608,7 @@ int paramC(const String &req) {
 void handleHttpRequest(WiFiClient &client, const String &req) {
   if (req.startsWith("GET /hw")) {
     int value = paramC(req);
+    forceOff("ручной ход");  // ручные кнопки главнее слежения за силой
     if (value == 0) {
       stopMotionWatchdog();
       sendText(client, "stop");
@@ -492,17 +622,44 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
     send_cmd(on ? NE_CMD_START_TEST : NE_CMD_STOP_TEST);
     sendText(client, on ? "start" : "stop");
   } else if (req.startsWith("GET /zero")) {
+    forceOff("возврат к 0");
     stopMotionWatchdog();
     send_target(0.0);
     sendText(client, "zero");
   } else if (req.startsWith("GET /cal")) {
+    forceOff("обнуление");
     stopMotionWatchdog();
     send_zero();
     sendText(client, "zeroed");
+  } else if (req.startsWith("GET /force")) {
+    // /force — состояние, /force?c=1 — включить, /force?c=0 — выключить.
+    // /force?d=1|-1 — куда ехать при F > нуля (1 — вверх), без перепрошивки.
+    int dp = req.indexOf("d=");
+    if (dp > 0) {
+      int v = req.substring(dp + 2).toInt();
+      if (v != 0) forcePosDirection = (v > 0) ? 1 : -1;
+    }
+    if (req.indexOf("c=") < 0) {
+      String body = forceMode ? "on " : "off ";
+      body += (forcePosDirection > 0) ? "1" : "-1";
+      sendText(client, body);
+    } else if (paramC(req) != 0) {
+      forceMode = true;
+      forceDir = 0;
+      forceHaveBaseline = false;
+      forceResumeAt = 0;
+      forceBaselineStamp = millis();
+      Serial1.println("сила: режим включён");
+      sendText(client, "on");
+    } else {
+      forceOff("с страницы");
+      sendText(client, "off");
+    }
   } else if (req.startsWith("GET /data")) {
     char body[48];
     if (readValid && (unsigned long)(millis() - readStamp) < 2000)
-      snprintf(body, sizeof body, "live %.3f %.3f %.3f", readL, readF, readD);
+      snprintf(body, sizeof body, "live %.3f %.3f %.3f %d",
+               readL, readF, readD, forceMode ? 1 : 0);
     else
       strcpy(body, "stale");
     sendText(client, body);
@@ -600,6 +757,7 @@ void setup() {
 
 void loop() {
   serviceMotionWatchdog();
+  serviceForce();  // до моста: телеметрия уже разобрана в pumpBus выше
   serviceWifiReconnect();
 
   // Обрыв клиента моста: остановить движение, начатое TCP-командой.
@@ -624,6 +782,7 @@ void loop() {
       bridgeActive = true;
       tcpMotionActive = false;
       tcpFrameLen = 0;
+      forceOff("подключён TCP-клиент");  // с ПК управляет клиент, не ESP
       Serial1.println("мост: клиент подключён");
     }
   }
@@ -649,5 +808,6 @@ void loop() {
 
   pumpBus();
 
+  serviceForce();
   serviceHttp();
 }
