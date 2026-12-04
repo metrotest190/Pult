@@ -90,16 +90,57 @@ bool tcpMotionActive = false;
 //   (-DBL_MAX, как кнопка «ВВЕРХ»), -1 = вниз (+DBL_MAX).
 //   При F меньше нуля направление противоположное.
 #define FORCE_POS_DIRECTION   1
-#define FORCE_TRIGGER_N       0.003f  // рост силы, при котором начинается ход, Н
-#define FORCE_RELEASE_N       0.0015f // возврат силы к нулю, при котором ход стоп, Н
+// Замер в покое на стенде: размах шума датчика 0.00200 Н — ровно старый
+// порог, то есть запускающий выброс был возможен без нажатия. Порог поднят
+// вдвое; 0.004 Н на этом стенде — всё ещё заведомо начало касания.
+#define FORCE_TRIGGER_N       0.004f  // рост сглаженной силы, при котором ход, Н
+#define FORCE_RELEASE_N       0.001f  // возврат сглаженной силы к нулю, при котором стоп, Н
                                       // (обязан быть меньше порога запуска)
-#define FORCE_BASELINE_ALPHA  0.10f   // подстройка нуля силы в покое, доля за шаг
-#define FORCE_BASELINE_MS     100UL   // шаг подстройки нуля (цикл крутится намного быстрее)
+#define FORCE_FAST_TRIGGER_N  0.010f  // рост мгновенной силы, при котором ход
+                                      // начинается сразу, без ожидания сглаживания
+#define FORCE_ATTACK_MS       40UL    // сглаживание силы на запуск, мс (реакция)
+#define FORCE_RELEASE_MS      80UL    // сглаживание силы на остановку, мс
+// Подстройка нуля силы. Замер на стенде: после прогрева датчика F ушла на
+// -0.009 Н при нуле 0, а прежнее условие «подстраивать только при
+// |delta| < FORCE_TRIGGER_N» не давало её догнать — ноль залипал, и
+// включение слежения гнало шток само. Ноль обязан догонять дрейф, но НЕ
+// нагрузку: разница между ними — скорость. Дрейф датчика измерен как
+// ~0.03 мН/с (9 мН за минуты), нажатие оператора — от 3 мН/с и выше.
+// Скорость подстройки выбирается между ними. При прежних 0.010 Н/с ноль
+// догонял даже плавное нажатие 3 мН/с: пик недобирал 20–30 %, а очень
+// медленное нажатие терялось целиком (замер: пик 0.0036 Н при baseline == F).
+#define FORCE_BASELINE_RATE_N_S  0.0003f // макс. скорость подстройки нуля, Н/с
+#define FORCE_STABLE_STEP_N      0.002f // шаг силы между кадрами — это покой, Н
+// Ноль подтягивается только внутри этой полосы от силы: всё, что выше, —
+// нагрузка, и тогда ноль стоит. Полоса шире шума (0.001–0.002 Н) и вдвое
+// уже порога запуска, поэтому подтянутый ноль не съедает нажатие.
+#define FORCE_ZERO_BAND_N        0.002f // полоса подстройки нуля, Н
+// Покой по РАЗМАХУ силы за последние кадры: дрейф нуля размах не меняет, а
+// нажатие — даже плавное — поднимает его выше шума. Порог выше худшего
+// измеренного шума (0.001–0.002 Н) и заметно ниже порога запуска.
+#define FORCE_QUIET_SPAN_N       0.0025f // размах силы в покое, Н
+#define FORCE_QUIET_SAMPLES      6       // сколько кадров смотреть размах
 #define FORCE_HEARTBEAT_MS    250UL   // перевзвод сторожа без кадров на шину
 #define FORCE_MAX_RUN_MS      20000UL // предохранитель от бесконечного хода
-#define FORCE_SETTLE_MS       500UL   // пауза после стопа перед новым запуском
+#define FORCE_SETTLE_MS       150UL   // пауза после стопа перед новым запуском
+// Скорость хода в слежении. Телеметрия платы приходит ~3 Гц (медиана 300 мс),
+// поэтому за время между кадрами шток успевает проехать speed * задержку.
+// На 15 мм/с это ~4.5 мм проскока - отсюда рывки, поэтому скорость растёт
+// с силой: слабое нажатие двигает медленно и точно, сильное - быстрее
+// снимает нагрузку. forceSpeed > 0 задаёт фиксированную скорость.
+#define FORCE_SPEED_MIN       3.0     // мм/с при силе около порога запуска
+#define FORCE_SPEED_MAX       20.0    // мм/с при силе >= FORCE_FULL_N
+// Порог полной скорости. Замер на стенде: рабочий пик усилия 0.094 Н,
+// поэтому 0.020 Н (прежнее значение) в 4.7 раза ниже пика — скорость
+// упиралась в максимум почти всегда и пропорциональность пропадала.
+#define FORCE_FULL_N          0.090f  // сила полной скорости, Н (фиксировано)
+#define FORCE_SPEED_UPDATE_MS 250UL   // как часто пересчитывать скорость на ходу
+#define FORCE_SPEED_STEP      0.5f    // переслать скорость, если изменилась на столько
 bool forceMode = false;
 int forcePosDirection = FORCE_POS_DIRECTION;  // можно поменять на ходу: /force?d=-1
+float forceSpeed = 0.0f;  // 0 - скорость по силе, >0 - фиксированная (/force?s=)
+float forceSentSpeed = 0.0f;      // скорость, которую сейчас знает плата
+uint32_t forceSpeedStamp = 0;     // когда скорость отправлялась последний раз
 bool forceHaveBaseline = false;
 int forceDir = 0;
 float forceBaseline = 0.0f;
@@ -107,6 +148,30 @@ uint32_t forceStartStamp = 0;
 uint32_t forceBeatStamp = 0;
 uint32_t forceResumeAt = 0;
 uint32_t forceBaselineStamp = 0;
+// Пик силы за сессию: по нему калибруется FORCE_FULL_N (см. тест на стенде).
+// Считается по отклонению ДО подстройки нуля, поэтому подтянутый ноль пик
+// не занижает (раньше метрика «съедала» медленное нажатие).
+float forcePeakN = 0.0f;          // максимум |F - ноль| до подстройки, Н
+uint32_t forcePeakStamp = 0;      // когда пик был зафиксирован
+bool forcePeakValid = false;
+// Окно последних кадров силы: размах по нему отличает покой от нагружения.
+float forceWin[FORCE_QUIET_SAMPLES];
+uint8_t forceWinCount = 0;        // сколько отсчётов в окне уже есть
+uint8_t forceWinPos = 0;          // куда писать следующий
+float forceSpanN = 0.0f;          // размах силы в окне, Н
+bool forceQuiet = false;          // в окне только шум — ноль можно подстраивать
+float forceDeltaN = 0.0f;         // текущая нагрузка F - ноль (для /stats)
+unsigned long forceServedStamp = 0;  // кадр, уже учтённый в окне
+uint32_t forceRunCount = 0;       // сколько раз режим запускал ход
+uint32_t forceStopCount = 0;      // сколько раз останавливал
+uint32_t forceMaxSpeedHit = 0;    // сколько раз скорость упиралась в максимум
+// Сглаженная сила (EMA по времени): одиночные выбросы шума датчика
+// не запускают ход, а настоящее усилие проходит за ~0.15 с.
+float forceSmooth = 0.0f;
+bool forceSmoothValid = false;        // есть ли уже отсчёт сглаживания
+float forcePrevF = 0.0f;              // сила в прошлом кадре — для шага покоя
+bool forcePrevValid = false;
+uint32_t forceSmoothStamp = 0;
 
 // STA reconnect выполняется из loop(), без блокирующего ожидания в setup().
 #define STA_RECONNECT_INTERVAL_MS 10000UL
@@ -152,7 +217,13 @@ uint32_t crc32_zlib(const uint8_t *p, size_t n) {
 
 // Собирает кадр и отправляет в UART шины.
 void ne_send(uint32_t cmd, const uint8_t *data, uint16_t len) {
-  uint8_t buf[32];
+  // 10 шапка + payload + 4 CRC. Буфер с запасом: раньше 32 байта хватало
+  // только пока payload <= 18, и любой более длинный кадр переполнял стек.
+  if (len > 32) {
+    Serial1.println("TX: payload слишком длинный, кадр отброшен");
+    return;
+  }
+  uint8_t buf[10 + 32 + 4];
   size_t n = 0;
   buf[n++] = 0xA5;
   buf[n++] = 0x5A;
@@ -187,6 +258,18 @@ void ne_send(uint32_t cmd, const uint8_t *data, uint16_t len) {
 float readL = 0.0f, readF = 0.0f, readD = 0.0f;
 bool readValid = false;
 unsigned long readStamp = 0;
+uint32_t tmFrames = 0;        // сколько кадров телеметрии принято
+uint32_t badValueCount = 0;   // сколько NaN/Inf отброшено
+uint32_t tmPeriodMs = 0;      // период между кадрами телеметрии (сглаженный)
+unsigned long tmPrevStamp = 0;
+// Пульт шлёт один и тот же кадр пачками (дубли), поэтому частота кадров не
+// равна частоте ОБНОВЛЕНИЯ данных. Для задержки контура важен второй
+// интервал: считаем кадры, в которых значение силы или смещения изменилось.
+uint32_t tmFreshCount = 0;
+uint32_t tmFreshPeriodMs = 0;
+unsigned long tmFreshPrevStamp = 0;
+float tmLastF = 0.0f, tmLastL = 0.0f;
+bool tmLastValid = false;
 
 // Общий разборщик кадров ne_protocol: отдельные буферы для шины и TCP-клиента,
 // одинаковые шапка/границы/версия/CRC; различается только обработчик кадра.
@@ -259,14 +342,45 @@ void handleFrame(uint32_t cmd, const uint8_t *d, uint16_t len) {
     uint8_t size = formatSize(fmt);
     if ((uint16_t)(off + size) > len) break;
     if (fmt == 0x00) {  // значения каналов приходят float
-      if (type == 0x01) readL = f32be(d + off);
-      else if (type == 0x02) readF = f32be(d + off);
-      else if (type == 0x03) readD = f32be(d + off);
+      float v = f32be(d + off);
+      // NaN/Inf в каналах реально встречаются. Без этой проверки NaN
+      // проходит все сравнения как false и запускает ход в случайную
+      // сторону, а baseline навсегда отравляется. Такие кадры — брак.
+      if (isfinite(v)) {
+        if (type == 0x01) readL = v;
+        else if (type == 0x02) readF = v;
+        else if (type == 0x03) readD = v;
+      } else {
+        badValueCount++;
+      }
     }
-    off += size * chanLen;
+    // chanLen — множитель шага канала; 0 или огромное значение сдвинули бы
+    // разбор за пределы payload и подставили чужие байты как силу.
+    if (chanLen == 0 || chanLen > 64) break;
+    off += (uint16_t)size * chanLen;
   }
   readValid = true;
-  readStamp = millis();
+  unsigned long now = millis();
+  if (tmPrevStamp != 0) {
+    uint32_t dt = (uint32_t)(now - tmPrevStamp);
+    // Сглаженный период: он и есть нижний предел реакции в контуре.
+    tmPeriodMs = tmPeriodMs ? (tmPeriodMs * 3 + dt) / 4 : dt;
+  }
+  tmPrevStamp = now;
+  readStamp = now;
+  tmFrames++;
+  // Частота смены значения (без дублей) — реальная скорость обновления силы.
+  if (!tmLastValid || readF != tmLastF || readL != tmLastL) {
+    tmLastValid = true;
+    tmLastF = readF;
+    tmLastL = readL;
+    if (tmFreshPrevStamp != 0) {
+      uint32_t dtf = (uint32_t)(now - tmFreshPrevStamp);
+      tmFreshPeriodMs = tmFreshPeriodMs ? (tmFreshPeriodMs * 3 + dtf) / 4 : dtf;
+    }
+    tmFreshPrevStamp = now;
+    tmFreshCount++;
+  }
 }
 
 void parseByte(uint8_t b) {
@@ -298,7 +412,11 @@ void parseTcpByte(uint8_t b) {
 void pumpBus() {
   while (Serial.available()) {
     uint8_t b = (uint8_t)Serial.read();
-    if (bridgeActive) bridge.write(b);  // bridgeActive, а не bridge: после обрыва клиент уже мёртв
+    // bridge.write() блокирует, когда TCP-буфер клиента полон (клиент
+    // перестал читать): цикл встал бы и сторож успел бы дать СТОП.
+    // Телеметрия — поток «по возможности», поэтому при заполненном
+    // буфере байт в сокет не пишем, но шину разбираем дальше.
+    if (bridgeActive && bridge.availableForWrite() > 0) bridge.write(b);
     parseByte(b);
   }
 }
@@ -337,11 +455,11 @@ void put_f64(uint8_t *p, double v) {
 // Ход штока: как set_const_displacement_mode в pult_sim, где шток едет
 // обратно знаку координаты (PISTON_DIRECTION = -1):
 //   ВВЕРХ -> цель -DBL_MAX, ВНИЗ -> +DBL_MAX, возврат к 0 -> 0.0;
-//   скорость всегда MOVE_SPEED.
-void send_target(double target) {
+//   скорость по умолчанию MOVE_SPEED (кнопки), в слежении - своя.
+void send_target(double target, double speed = MOVE_SPEED) {
   uint8_t data[16];
   put_f64(data, target);
-  put_f64(data + 8, MOVE_SPEED);
+  put_f64(data + 8, speed);
   waitBusIdle(WIFI_CMD_BUS_QUIET_MS, WIFI_CMD_BUS_MAX_MS);
   ne_send(NE_CMD_SET_CONST_DISPLACEMENT_MODE, data, 16);
 }
@@ -364,9 +482,9 @@ void armMotionWatchdog(int direction) {
   motionWatchdogDeadline = millis() + MOTION_HEARTBEAT_MS;
 }
 
-void refreshMotionWatchdog(int direction) {
+void refreshMotionWatchdog(int direction, double speed = MOVE_SPEED) {
   if (!motionWatchdogActive || motionWatchdogDirection != direction) {
-    send_target(direction > 0 ? -DBL_MAX : DBL_MAX);
+    send_target(direction > 0 ? -DBL_MAX : DBL_MAX, speed);
     armMotionWatchdog(direction);
   } else {
     motionWatchdogDeadline = millis() + MOTION_HEARTBEAT_MS;
@@ -389,7 +507,11 @@ void forceStop(const char *reason) {
   forceDir = 0;
   stopMotionWatchdog();
   forceBaseline = readF;
+  forceSmooth = 0.0f;
+  forceSmoothValid = false;
+  forceSentSpeed = 0.0f;
   forceResumeAt = millis() + FORCE_SETTLE_MS;
+  forceStopCount++;
   Serial1.print("сила: стоп, ");
   Serial1.println(reason);
 }
@@ -403,37 +525,133 @@ void forceOff(const char *reason) {
   Serial1.println(reason);
 }
 
+// Скорость хода в слежении: слабое нажатие - медленно и точно, сильное -
+// быстрее снимает нагрузку. Проскок за задержку кадра пропорционален скорости.
+float forceSpeedFor(float delta) {
+  if (forceSpeed > 0.0f) return forceSpeed;  // задано вручную: /force?s=
+  float n = fabs(delta) / FORCE_FULL_N;
+  if (n >= 1.0f) return FORCE_SPEED_MAX;
+  return FORCE_SPEED_MIN + (FORCE_SPEED_MAX - FORCE_SPEED_MIN) * n;
+}
+
 // Вызывается каждый цикл: пока стенд стоит — следит за ростом F, пока
 // едет по силе — держит сторож свежим (без кадров на шину) и ловит
 // возврат силы к нулю.
 void serviceForce() {
-  if (!forceMode) return;
-
   if (!readValid || (unsigned long)(millis() - readStamp) > 2000) {
-    if (forceDir) forceStop("нет телеметрии");
-    forceHaveBaseline = false;
+    if (forceMode) {
+      if (forceDir) forceStop("нет телеметрии");
+      forceHaveBaseline = false;
+    }
     return;
   }
 
   if (!forceHaveBaseline) {
-    forceBaseline = readF;
+    forceBaseline = readF;   // ноль силы при первом кадре телеметрии
     forceHaveBaseline = true;
-    return;
+    forcePrevValid = false;  // шаг между кадрами считаем со следующего
+  }
+
+  // Шаг силы между кадрами: нажатие даёт большой шаг, дрейф нуля — малый.
+  // По нему отличаем покой от нагружения, не дожидаясь производной по времени.
+  float forceStep = 0.0f;
+  if (forcePrevValid) forceStep = readF - forcePrevF;
+  forcePrevF = readF;
+  forcePrevValid = true;
+
+  // Окно последних кадров: размах по нему — единственный признак покоя,
+  // который не съедает медленное нажатие. Дрейф нуля размах не меняет
+  // (сигнал просто медленно уезжает), а нажатие поднимает его выше шума.
+  if (readStamp != forceServedStamp) {
+    forceServedStamp = readStamp;
+    forceWin[forceWinPos] = readF;
+    forceWinPos = (uint8_t)((forceWinPos + 1) % FORCE_QUIET_SAMPLES);
+    if (forceWinCount < FORCE_QUIET_SAMPLES) forceWinCount++;
+    float wMin = readF, wMax = readF;
+    for (uint8_t i = 0; i < forceWinCount; i++) {
+      if (forceWin[i] < wMin) wMin = forceWin[i];
+      if (forceWin[i] > wMax) wMax = forceWin[i];
+    }
+    forceSpanN = wMax - wMin;
+    forceQuiet = (forceWinCount >= FORCE_QUIET_SAMPLES) &&
+                 (forceSpanN <= FORCE_QUIET_SPAN_N);
+  }
+
+  // Нагрузка — отклонение от нуля ДО подстройки. Пик считается по нему:
+  // подтянутый ноль его больше не занижает.
+  float deltaPre = readF - forceBaseline;
+  float magnitude = fabs(deltaPre);
+  if (magnitude > forcePeakN) {
+    forcePeakN = magnitude;
+    forcePeakStamp = millis();
+    forcePeakValid = true;
+  }
+
+  // Подстройка нуля: только в покое (размах окна — это шум) и только внутри
+  // узкой полосы вокруг нуля. Скорость ограничена RATE, поэтому дрейф датчика
+  // ноль догоняет, а нажатие и удерживаемое усилие — нет: за полосой ноль
+  // стоит, и нагрузка (а с ней и пик) остаётся видимой.
+  if (!forceDir && forceQuiet && fabs(deltaPre) <= FORCE_ZERO_BAND_N &&
+      fabs(forceStep) <= FORCE_STABLE_STEP_N) {
+    uint32_t baseNow = millis();
+    uint32_t baseDt = baseNow - forceBaselineStamp;
+    forceBaselineStamp = baseNow;
+    if (baseDt > 2000) baseDt = 2000;  // редкие кадры не разрешают прыжок нуля
+    float maxStep = FORCE_BASELINE_RATE_N_S * ((float)baseDt / 1000.0f);
+    float corr = deltaPre;
+    if (fabs(corr) > maxStep) corr = (corr > 0.0f) ? maxStep : -maxStep;
+    forceBaseline += corr;
   }
 
   float delta = readF - forceBaseline;
+  forceDeltaN = delta;
+
+  if (!forceMode) return;
+
+  // Сглаживание по времени: один выброс шума не запускает ход. На запуск
+  // постоянная короткая (FORCE_ATTACK_MS) — реакция в пределах кадра
+  // телеметрии; на остановку длиннее (FORCE_RELEASE_MS), чтобы не ловить
+  // шум датчика у нуля.
+  uint32_t smoothNow = millis();
+  uint32_t smoothDt = smoothNow - forceSmoothStamp;
+  forceSmoothStamp = smoothNow;
+  if (!forceSmoothValid) {
+    forceSmooth = delta;
+    forceSmoothValid = true;
+  } else {
+    if (smoothDt > 200) smoothDt = 200;
+    float smoothTau = forceDir ? (float)FORCE_RELEASE_MS
+                               : (float)FORCE_ATTACK_MS;
+    forceSmooth += (delta - forceSmooth) *
+                   ((float)smoothDt / ((float)smoothDt + smoothTau));
+  }
 
   if (forceDir) {
     // F вернулась к нулю — стенд останавливается.
-    if (fabs(delta) <= FORCE_RELEASE_N) { forceStop("F вернулась к нулю"); return; }
+    if (fabs(forceSmooth) <= FORCE_RELEASE_N) { forceStop("F вернулась к нулю"); return; }
     // Сила перескочила ноль в другую сторону — ход больше её не снимает.
-    if (delta * forceDir < 0 && fabs(delta) >= FORCE_TRIGGER_N) {
+    if (forceSmooth * forceDir < 0 && fabs(forceSmooth) >= FORCE_TRIGGER_N) {
       forceStop("F сменила знак");
       return;
     }
     if ((unsigned long)(millis() - forceStartStamp) > FORCE_MAX_RUN_MS) {
       forceStop("предел времени хода");
       return;
+    }
+    // Скорость на ходу пересчитывается по текущей силе: слабее нажатие —
+    // медленнее и точнее, сильнее — быстрее. Кадр шлём только при заметном
+    // изменении и не чаще FORCE_SPEED_UPDATE_MS, чтобы не забивать шину.
+    float wantSpeed = forceSpeedFor(delta);
+    if ((unsigned long)(millis() - forceSpeedStamp) >= FORCE_SPEED_UPDATE_MS &&
+        fabs(wantSpeed - forceSentSpeed) >= FORCE_SPEED_STEP) {
+      if (wantSpeed >= FORCE_SPEED_MAX) forceMaxSpeedHit++;
+      forceSentSpeed = wantSpeed;
+      forceSpeedStamp = millis();
+      send_target(forceDir > 0 ? -DBL_MAX : DBL_MAX, wantSpeed);
+      armMotionWatchdog(forceDir);
+      forceBeatStamp = millis();
+      Serial1.printf("сила: скорость -> %.1f мм/с (F %.3f Н)\n",
+                     wantSpeed, readF);
     }
     if ((unsigned long)(millis() - forceBeatStamp) >= FORCE_HEARTBEAT_MS) {
       refreshMotionWatchdog(forceDir);  // только продлевает срок, кадр не шлёт
@@ -446,21 +664,49 @@ void serviceForce() {
   if (motionWatchdogActive || tcpMotionActive) return;
   if ((int32_t)(millis() - forceResumeAt) < 0) return;
 
-  if (fabs(delta) < FORCE_TRIGGER_N) {
-    // Медленный дрейф нуля (~1 с), чтобы шум и прогресс датчика не копились.
-    if ((unsigned long)(millis() - forceBaselineStamp) >= FORCE_BASELINE_MS) {
-      forceBaselineStamp = millis();
-      forceBaseline += delta * FORCE_BASELINE_ALPHA;
-    }
+  // Большой скачок силы запускает ход сразу, не дожидаясь сглаживания.
+  // Дрейф нуля здесь уже сделан выше, общим для всех режимов.
+  if (fabs(forceSmooth) < FORCE_TRIGGER_N && fabs(delta) < FORCE_FAST_TRIGGER_N) {
     return;
   }
 
+  forceSmooth = delta;  // слежение за силой стартует с текущего значения
   forceDir = (delta > 0) ? forcePosDirection : -forcePosDirection;
   forceStartStamp = millis();
   forceBeatStamp = millis();
-  refreshMotionWatchdog(forceDir);  // отправит цель и взведёт сторож
-  Serial1.printf("сила: %.3f Н (ноль %.3f) -> %s\n", readF, forceBaseline,
-                 forceDir > 0 ? "вверх" : "вниз");
+  float speed = forceSpeedFor(delta);
+  forceSentSpeed = speed;
+  forceSpeedStamp = millis();
+  forceRunCount++;
+  refreshMotionWatchdog(forceDir, speed);  // отправит цель и взведёт сторож
+  Serial1.printf("сила: %.3f Н (сглаж. %.3f, ноль %.3f) -> %s %.1f мм/с\n",
+                 readF, forceSmooth, forceBaseline,
+                 forceDir > 0 ? "вверх" : "вниз", speed);
+}
+
+// Сброс статистики: пик силы и счётчики.
+void resetStats() {
+  forcePeakN = 0.0f;
+  forcePeakValid = false;
+  forcePeakStamp = 0;
+  forceRunCount = 0;
+  forceStopCount = 0;
+  forceMaxSpeedHit = 0;
+  tmFrames = 0;
+  badValueCount = 0;
+  tmPeriodMs = 0;
+  tmPrevStamp = 0;
+  tmFreshCount = 0;
+  tmFreshPeriodMs = 0;
+  tmFreshPrevStamp = 0;
+  tmLastValid = false;
+  forcePrevValid = false;
+  forceWinCount = 0;
+  forceWinPos = 0;
+  forceSpanN = 0.0f;
+  forceQuiet = false;
+  forceDeltaN = 0.0f;
+  forceServedStamp = 0;
 }
 
 // «Обнулить» как в pult_ui: по каждой оси RESET и сразу CALIBRATION.
@@ -579,24 +825,74 @@ function poll(){
 poll();
 </script></body></html>)HTML";
 
-// Шапка ответа одна для текста и для страницы.
+// Тело ответа пишем порциями и между ними добираем байты с шины и продлеваем
+// сторож движения. Иначе client.print() на медленном телефоне блокирует цикл
+// на всё время отправки страницы, шина теряет кадры, а сторож успевает дать
+// СТОП прямо во время слежения.
+//
+// Жёсткий дедлайн обязателен: если клиент оборвал соединение или перестал
+// читать, availableForWrite() навсегда 0 и без таймаута цикл висит вечно.
+// На железе это ловилось: ICMP идёт, а TCP не принимается — модуль мёртв
+// до перезагрузки по питанию.
+#define HTTP_SEND_TIMEOUT_MS 3000UL
+
+bool writeBody(WiFiClient &client, const char *data, size_t len) {
+  size_t sent = 0;
+  uint32_t started = millis();
+  while (sent < len) {
+    if (!client.connected()) return false;
+    if ((uint32_t)(millis() - started) >= HTTP_SEND_TIMEOUT_MS) {
+      Serial1.println("http: клиент не читает, ответ оборван");
+      client.stop();
+      return false;
+    }
+    int room = client.availableForWrite();
+    if (room <= 0) {
+      pumpBus();
+      serviceMotionWatchdog();
+      delay(1);
+      continue;
+    }
+    size_t chunk = (size_t)room;
+    if (chunk > len - sent) chunk = len - sent;
+    if (chunk > 256) chunk = 256;
+    client.write((const uint8_t *)data + sent, chunk);
+    sent += chunk;
+    pumpBus();
+    serviceMotionWatchdog();
+  }
+  return true;
+}
+
 void sendHeaders(WiFiClient &client, const char *contentType, size_t len) {
-  client.print("HTTP/1.1 200 OK\r\nContent-Type: ");
-  client.print(contentType);
-  client.print("\r\nCache-Control: no-store\r\nContent-Length: ");
-  client.print((unsigned long)len);
-  client.print("\r\nConnection: close\r\n\r\n");
+  char head[192];
+  int n = snprintf(head, sizeof head,
+                   "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n"
+                   "Cache-Control: no-store\r\nContent-Length: %lu\r\n"
+                   "Connection: close\r\n\r\n",
+                   contentType, (unsigned long)len);
+  if (n > 0) writeBody(client, head, (size_t)n);
 }
 
 // Нажатие = ход, отпускание = СТОП: без JS-события кнопка шлёт одну команду.
 void sendText(WiFiClient &client, const String &body) {
   sendHeaders(client, "text/plain; charset=utf-8", body.length());
-  client.print(body);
+  writeBody(client, body.c_str(), body.length());
 }
 
 void sendPage(WiFiClient &client) {
-  sendHeaders(client, "text/html; charset=utf-8", strlen_P(PAGE));
-  client.print(FPSTR(PAGE));
+  size_t len = strlen_P(PAGE);
+  sendHeaders(client, "text/html; charset=utf-8", len);
+  char chunk[257];
+  size_t off = 0;
+  while (off < len) {
+    size_t n = len - off;
+    if (n > sizeof(chunk) - 1) n = sizeof(chunk) - 1;
+    memcpy_P(chunk, PAGE + off, n);
+    chunk[n] = '\0';
+    if (!writeBody(client, chunk, n)) return;  // клиент отвалился
+    off += n;
+  }
 }
 
 // Значение параметра c= из строки запроса (для /hw и /test).
@@ -634,19 +930,41 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
   } else if (req.startsWith("GET /force")) {
     // /force — состояние, /force?c=1 — включить, /force?c=0 — выключить.
     // /force?d=1|-1 — куда ехать при F > нуля (1 — вверх), без перепрошивки.
+    // /force?s=N — фиксированная скорость слежения, мм/с; s=0 — снова по силе.
     int dp = req.indexOf("d=");
     if (dp > 0) {
       int v = req.substring(dp + 2).toInt();
       if (v != 0) forcePosDirection = (v > 0) ? 1 : -1;
     }
+    int sp = req.indexOf("s=");
+    if (sp > 0) {
+      float v = req.substring(sp + 2).toFloat();
+      if (v >= 0.0f && v <= 50.0f) forceSpeed = v;
+    }
+    // /force?reset=1 — сбросить пик силы и счётчики.
+    if (req.indexOf("reset=1") > 0) resetStats();
+    // /force?z=1 — заново взять ноль силы по текущему F. Нужен, если датчик
+    // ушёл в стороне быстрее, чем ноль успевает подтянуться (дрейф > 0.3 мН/с).
+    if (req.indexOf("z=1") > 0) {
+      forceHaveBaseline = false;
+      forceSmoothValid = false;
+      forceWinCount = 0;
+      forceQuiet = false;
+      Serial1.println("сила: ноль пересчитан по текущему F");
+    }
     if (req.indexOf("c=") < 0) {
       String body = forceMode ? "on " : "off ";
       body += (forcePosDirection > 0) ? "1" : "-1";
+      body += " ";
+      body += (forceSpeed > 0.0f) ? ("s=" + String(forceSpeed, 1))
+                                  : String("s=auto");
       sendText(client, body);
     } else if (paramC(req) != 0) {
       forceMode = true;
       forceDir = 0;
       forceHaveBaseline = false;
+      forceSmooth = 0.0f;
+      forceSmoothValid = false;
       forceResumeAt = 0;
       forceBaselineStamp = millis();
       Serial1.println("сила: режим включён");
@@ -655,6 +973,34 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
       forceOff("с страницы");
       sendText(client, "off");
     }
+  } else if (req.startsWith("GET /stats")) {
+    // Всё для теста на стенде: период телеметрии, шум, пик силы, счётчики.
+    // Буфер с запасом: если строка со всеми счётчиками не влезает, snprintf
+    // молча обрежет её, и тест прочитает половину полей.
+    char body[768];
+    float noise = 0.0f;
+    if (readValid) noise = fabs(readF - forceBaseline);
+    snprintf(body, sizeof body,
+             "tm_frames %lu\ntm_update_ms %lu\ntm_period_ms %lu\n"
+             "bad_values %lu\n"
+             "L %.4f\nF %.4f\nD %.4f\nbaseline %.4f\nnoise %.4f\n"
+             "delta %.4f\nspan_N %.4f\nquiet %d\n"
+             "peak_N %.4f\npeak_age_ms %lu\nfull_N %.4f\n"
+             "speed_min %.1f\nspeed_max %.1f\nsent_speed %.1f\n"
+             "runs %lu\nstops %lu\nspeed_max_hits %lu\n"
+             "mode %d\ndir %d\n",
+             (unsigned long)tmFrames, (unsigned long)tmFreshPeriodMs,
+             (unsigned long)tmPeriodMs,
+             (unsigned long)badValueCount,
+             readL, readF, readD, forceBaseline, noise,
+             forceDeltaN, forceSpanN, forceQuiet ? 1 : 0,
+             forcePeakN,
+             forcePeakValid ? (unsigned long)(millis() - forcePeakStamp) : 0UL,
+             FORCE_FULL_N, FORCE_SPEED_MIN, FORCE_SPEED_MAX, forceSentSpeed,
+             (unsigned long)forceRunCount, (unsigned long)forceStopCount,
+             (unsigned long)forceMaxSpeedHit,
+             forceMode ? 1 : 0, forceDir);
+    sendText(client, body);
   } else if (req.startsWith("GET /data")) {
     char body[48];
     if (readValid && (unsigned long)(millis() - readStamp) < 2000)
@@ -732,6 +1078,7 @@ void setup() {
   Serial.begin(LINK_BAUD);   // UART0 -> шина
   Serial1.begin(LOG_BAUD);   // GPIO2 -> лог на второй USB-TTL
 
+
   WiFi.mode(WIFI_AP_STA);
   // Без modem sleep: с ним ответ на HTTP-запрос ждёт до следующего окна
   // пробуждения радиомодуля — это и была основная задержка кнопок.
@@ -757,7 +1104,6 @@ void setup() {
 
 void loop() {
   serviceMotionWatchdog();
-  serviceForce();  // до моста: телеметрия уже разобрана в pumpBus выше
   serviceWifiReconnect();
 
   // Обрыв клиента моста: остановить движение, начатое TCP-командой.
