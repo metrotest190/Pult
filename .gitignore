@@ -9,7 +9,7 @@ Debug/
 *.su
 
 # Вложенные репозитории (мусор от GitHub Desktop)
-Pult/
+/Pult/
 
 # Python: кэш байткода и логи опросов отладчика
 __pycache__/
