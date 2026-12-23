@@ -3,10 +3,12 @@
 """Проверка согласованности грамматики и разбора VoiceCommand.kt.
 
 Читает исходник VoiceCommand.kt, достаёт из него таблицы PHRASES, UNITS,
-TENS, SPEED_PREFIX и MAX_SPEED, повторяет на Python те же правила
-(normalize, ruNumber, parseNumber, parse) и проверяет каждую фразу
-GRAMMAR: она должна давать ровно то действие, что записано в таблице
-(или /force?s=N для «скорость ...»). Плюс круговой тест чисел 0..50.
+TENS, SPEED_PREFIX, MAX_SPEED и WAKE_WORD, повторяет на Python те же
+правила (normalize, ruNumber, parse) и проверяет:
+- каждая фраза GRAMMAR даёт нужное действие (wake и список команд);
+- «маруся» без команды даёт wake=true, пустой список;
+- «маруся вниз быстрее» даёт wake=true, Hold(-1), Faster;
+- числа «скорость N» 0..50 разбираются обратно в N.
 
 Запуск:
     python -X utf8 android/PultVoice/check_voice_grammar.py
@@ -43,15 +45,19 @@ def main():
 
     prefix = re.search(r'SPEED_PREFIX\s*=\s*"([^"]+)"', src).group(1)
     max_speed = int(re.search(r"MAX_SPEED\s*=\s*(\d+)", src).group(1))
+    wake = re.search(r'WAKE_WORD\s*=\s*"([^"]+)"', src).group(1)
 
     units = {k: int(v) for k, v in strings(src, "UNITS").items()}
     tens = {k: int(v) for k, v in strings(src, "TENS").items()}
 
     phrases = {}
-    for phrase, kind, arg in re.findall(
-            r'"([^"]+)"\s+to\s+Action\.(\w+)(?:\(([^)]*)\))?', block(src, "PHRASES")):
-        if kind == "Stop":
-            phrases[phrase] = ("Stop", None)
+    # разбор PHRASES: Stop/Faster/Slower без аргумента, Hold(int), Get("path")
+    for m in re.finditer(
+            r'"([^"]+)"\s+to\s+Action\.(Stop|Faster|Slower|Hold|Get)(?:\(([^)]*)\))?',
+            block(src, "PHRASES")):
+        phrase, kind, arg = m.group(1), m.group(2), m.group(3)
+        if kind in ("Stop", "Faster", "Slower"):
+            phrases[phrase] = (kind, None)
         elif kind == "Hold":
             phrases[phrase] = ("Hold", int(arg))
         elif kind == "Get":
@@ -72,54 +78,71 @@ def main():
         s = re.sub(r"[^a-zа-я0-9 ]", " ", s)
         return re.sub(r"\s+", " ", s).strip()
 
-    def parse_number(text):
-        total, found = 0, False
-        for tok in text.split(" "):
-            if tok in tens:
-                total += tens[tok]; found = True
-            elif tok in units:
-                total += units[tok]; found = True
-            else:
-                return None
-        return total if found else None
+    speed_phrases = {f"{prefix} {ru_number(n)}": ("Get", f"/force?s={n}")
+                     for n in range(max_speed + 1)}
+    all_phrases = {**phrases, **speed_phrases}
+    max_words = max(k.count(" ") + 1 for k in all_phrases)
 
     def parse(raw):
-        s = normalize(raw)
-        if not s:
-            return None
-        if s in phrases:
-            return phrases[s]
-        if s.startswith(prefix + " "):
-            n = parse_number(s[len(prefix):].strip())
-            if n is not None and 0 <= n <= max_speed:
-                return ("Get", f"/force?s={n}")
-        return None
+        words = [w for w in normalize(raw).split(" ") if w]
+        out, has_wake, i = [], False, 0
+        while i < len(words):
+            if words[i] == wake:
+                has_wake = True
+                i += 1
+                continue
+            act, ln = None, min(max_words, len(words) - i)
+            while ln > 0:
+                act = all_phrases.get(" ".join(words[i:i + ln]))
+                if act is not None:
+                    break
+                ln -= 1
+            if act is not None:
+                out.append(act)
+                i += ln
+            else:
+                i += 1
+        return has_wake, out
 
     # --- сама грамматика, как её строит Kotlin -------------------------
-    grammar = list(phrases) + [f"{prefix} {ru_number(n)}" for n in range(max_speed + 1)] + ["[unk]"]
+    stop_keys = [k for k, v in all_phrases.items() if v[0] == "Stop"]
+    grammar = [wake] + stop_keys + list(all_phrases) + \
+              [f"{wake} {k}" for k in all_phrases] + ["[unk]"]
 
     ok, bad, skipped = [], [], []
     for p in grammar:
         if p == "[unk]":
             skipped.append(p)  # служебный маркер Vosk, не команда
             continue
-        if p in phrases:
-            expected = phrases[p]
-        elif p.startswith(prefix + " "):
-            expected = ("Get", f"/force?s={parse_number(p[len(prefix):].strip())}")
+        if p == wake:
+            expected = (True, [])
+        elif p.startswith(wake + " "):
+            expected = (True, [all_phrases[p[len(wake) + 1:]]])
+        elif p in all_phrases:
+            expected = (False, [all_phrases[p]])
         else:
-            expected = None
+            expected = (False, [])
         got = parse(p)
-        (ok if got == expected and got is not None else bad).append((p, expected, got))
+        (ok if got == expected else bad).append((p, expected, got))
 
-    # --- числа словами: ruNumber -> parseNumber ------------------------
+    # слитная фраза с кодовым словом и без него
+    combo = parse(f"{wake} вниз быстрее")
+    expected_combo = (True, [("Hold", -1), ("Faster", None)])
+    if combo != expected_combo:
+        bad.append((f"{wake} вниз быстрее", expected_combo, combo))
+    bare_combo = parse("вниз быстрее")
+    expected_bare = (False, [("Hold", -1), ("Faster", None)])
+    if bare_combo != expected_bare:
+        bad.append(("вниз быстрее", expected_bare, bare_combo))
+
+    # число слов обратно в число: 0..50
     num_bad = []
     for n in range(max_speed + 1):
-        back = parse_number(ru_number(n))
-        if back != n:
-            num_bad.append((n, ru_number(n), back))
+        got = parse(f"{prefix} {ru_number(n)}")
+        if got != (False, [("Get", f"/force?s={n}")]):
+            num_bad.append((n, ru_number(n), got))
 
-    print(f"фраз в PHRASES: {len(phrases)}, фраз в GRAMMAR: {len(grammar)}")
+    print(f"фраз в PHRASES: {len(phrases)}, фраз в GRAMMAR: {len(grammar)}, кодовое слово: «{wake}»")
     print(f"сопоставлено: {len(ok)}, не сопоставлено: {len(bad)}, пропущено: {skipped}")
     if bad:
         print("НЕ СОПОСТАВЛЕНЫ:")
@@ -127,16 +150,13 @@ def main():
             print(f"  «{p}»: ожидалось {expected}, получено {got}")
     if num_bad:
         print("ОШИБКИ ЧИСЕЛ:")
-        for n, w, back in num_bad:
-            print(f"  {n}: «{w}» -> {back}")
+        for n, w, got in num_bad:
+            print(f"  {n}: «{w}» -> {got}")
 
-    # что реально во что превращается
-    print("\nдействия:")
+    print("\nдействия (без кодового слова):")
     seen = {}
-    for p in grammar:
-        if p == "[unk]":
-            continue
-        a = parse(p)
+    for p in all_phrases:
+        a = tuple(parse(p)[1]) if parse(p)[1] else None
         seen.setdefault(a, []).append(p)
     for a, ps in seen.items():
         tail = "…" if len(ps) > 6 else ""

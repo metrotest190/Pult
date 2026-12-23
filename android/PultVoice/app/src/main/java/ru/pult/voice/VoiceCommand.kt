@@ -7,6 +7,12 @@ package ru.pult.voice
  * HTTP-запрос, который шлёт страница пульта (см. tools/esp01s/README.md).
  * Грамматика Vosk строится из той же таблицы фраз, поэтому распознаватель
  * и разбор не могут разойтись.
+ *
+ * Слово «маруся» включает голосовое управление на 30 секунд (таймер
+ * ведёт MainActivity), после этого команды можно говорить без него.
+ * «Стоп»/«стоять»/«хватит» работают всегда, с кодовым словом и без
+ * него. Для «стоп» таймер не включается, но на активном таймере
+ * он его перезапускает, как и любая другая команда.
  */
 object VoiceCommand {
 
@@ -22,14 +28,20 @@ object VoiceCommand {
 
         /** Стоп и отмена повторов. */
         object Stop : Action()
+
+        /** Прибавить скорость текущего/следующего хода. */
+        object Faster : Action()
+
+        /** Убавить скорость текущего/следующего хода. */
+        object Slower : Action()
     }
 
     private const val SPEED_PREFIX = "скорость"
     private const val MAX_SPEED = 50
+    const val WAKE_WORD = "маруся"
 
-    // Фраза -> действие. Только точные фразы: словарь голосового пульта
-    // закрытый, а порядок не важен, потому что «стоп тест» и «ноль силы»
-    // ищутся как целая строка, а не по отдельным словам.
+    // Фраза -> действие. Словарь голосового пульта закрытый; в одной записи
+    // может быть несколько фраз подряд («вниз быстрее», «медленнее стоп»).
     private val PHRASES: Map<String, Action> = linkedMapOf(
         "стоп" to Action.Stop,
         "стоять" to Action.Stop,
@@ -39,6 +51,11 @@ object VoiceCommand {
         "подъем" to Action.Hold(1),
         "вниз" to Action.Hold(-1),
         "опусти" to Action.Hold(-1),
+
+        "быстрее" to Action.Faster,
+        "побыстрее" to Action.Faster,
+        "медленнее" to Action.Slower,
+        "помедленнее" to Action.Slower,
 
         "в ноль" to Action.Get("/zero"),
         "верни в ноль" to Action.Get("/zero"),
@@ -58,6 +75,17 @@ object VoiceCommand {
 
         "покажи силу" to Action.Get("/data"),
         "покажи данные" to Action.Get("/data"),
+    )
+
+    /** Кнопки на экране: по одной на действие, синонимы остаются только для голоса. */
+    val BUTTONS: List<Pair<String, Action>> = listOf(
+        "стоп" to Action.Stop,
+        "вверх" to Action.Hold(1),
+        "вниз" to Action.Hold(-1),
+        "в ноль" to Action.Get("/zero"),
+        "тест" to Action.Get("/test?c=1"),
+        "стоп тест" to Action.Get("/test?c=0"),
+        "следи за силой" to Action.Get("/force?c=1"),
     )
 
     private val UNITS = linkedMapOf(
@@ -81,10 +109,24 @@ object VoiceCommand {
         return if (n % 10 == 0) word(tens, TENS) else "${word(tens, TENS)} ${word(n % 10, UNITS)}"
     }
 
-    /** Грамматика Vosk: распознаватель выбирает только из этих фраз. */
-    val GRAMMAR: List<String> = PHRASES.keys.toList() +
-        (0..MAX_SPEED).map { "$SPEED_PREFIX ${ruNumber(it)}" } +
-        "[unk]"
+    /** Фразы «скорость N», N — мм/с для слежения за силой. */
+    private val SPEED_PHRASES: Map<String, Action> =
+        (0..MAX_SPEED).associate { "$SPEED_PREFIX ${ruNumber(it)}" to Action.Get("/force?s=$it") }
+
+    /** Все фразы: команды + «скорость N». */
+    private val ALL: Map<String, Action> = PHRASES + SPEED_PHRASES
+    private val MAX_PHRASE_WORDS = ALL.keys.maxOf { it.count { c -> c == ' ' } + 1 }
+
+    /** Фразы «стоп» без кодового слова: работают всегда. */
+    private val STOP_KEYS: List<String> =
+        ALL.filterValues { it is Action.Stop }.keys.toList()
+
+    /**
+     * Грамматика Vosk: само слово «маруся», все команды отдельно (для
+     * активного таймера) и «маруся <команда>» одной фразой.
+     */
+    val GRAMMAR: List<String> =
+        listOf(WAKE_WORD) + STOP_KEYS + ALL.keys + ALL.keys.map { "$WAKE_WORD $it" } + "[unk]"
 
     /** Нижний регистр, ё -> е, без знаков препинания, одиночные пробелы. */
     fun normalize(raw: String): String =
@@ -94,30 +136,38 @@ object VoiceCommand {
             .replace(Regex("\\s+"), " ")
             .trim()
 
-    /** Число словами («двадцать пять» -> 25). null, если это не число. */
-    private fun parseNumber(text: String): Int? {
-        var total = 0
-        var found = false
-        for (tok in text.split(' ')) {
-            val t = TENS[tok]
-            val u = UNITS[tok]
-            when {
-                t != null -> { total += t; found = true }
-                u != null -> { total += u; found = true }
-                else -> return null
+    /** Результат разбора: было ли слово «маруся» и какие команды нашлись. */
+    data class Parsed(val wake: Boolean, val actions: List<Action>)
+
+    fun parse(raw: String): Parsed {
+        val words = normalize(raw).split(' ').filter { it.isNotEmpty() }
+        // Идём по словам и на каждом шаге берём самую длинную фразу из
+        // словаря; незнакомое слово пропускаем. «Маруся» отмечается в
+        // результате (wake), поэтому «маруся вниз быстрее» даёт
+        // wake=true, Hold(-1), Faster. Проверка таймера — в MainActivity.
+        val out = ArrayList<Action>()
+        var wake = false
+        var i = 0
+        while (i < words.size) {
+            if (words[i] == WAKE_WORD) {
+                wake = true
+                i++
+                continue
+            }
+            var act: Action? = null
+            var len = minOf(MAX_PHRASE_WORDS, words.size - i)
+            while (len > 0) {
+                act = ALL[words.subList(i, i + len).joinToString(" ")]
+                if (act != null) break
+                len--
+            }
+            if (act != null) {
+                out.add(act)
+                i += len
+            } else {
+                i++
             }
         }
-        return if (found) total else null
-    }
-
-    fun parse(raw: String): List<Action> {
-        val s = normalize(raw)
-        if (s.isEmpty()) return emptyList()
-        PHRASES[s]?.let { return listOf(it) }
-        if (s.startsWith("$SPEED_PREFIX ")) {
-            val n = parseNumber(s.removePrefix(SPEED_PREFIX).trim())
-            if (n != null && n in 0..MAX_SPEED) return listOf(Action.Get("/force?s=$n"))
-        }
-        return emptyList()
+        return Parsed(wake, out)
     }
 }
