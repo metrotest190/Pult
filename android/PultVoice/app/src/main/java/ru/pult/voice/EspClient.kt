@@ -24,14 +24,34 @@ class EspClient(
     private val host: () -> String,
     private val onLog: (String) -> Unit,
 ) {
-    private val single = Executors.newSingleThreadExecutor()
+    // Две очереди: быстрая — ход, стоп, скорость и наклон; медленная —
+    // опрос /data, /speed и остальные GET, чтобы они не тормозили команды.
+    private val fast = Executors.newSingleThreadExecutor()
+    private val slow = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val hold = Handler(Looper.getMainLooper())
     private val holdInFlight = AtomicBoolean(false)
-    private var holdToken = 0
     private var holdDir = 0
     private var holding = false
     @Volatile private var holdSpeed = HOLD_SPEED_DEFAULT
+
+    /** Heartbeat хода: один запрос в полёте, ставит следующий тик. */
+    private val holdBeat = object : Runnable {
+        override fun run() {
+            if (!holding) return
+            if (holdInFlight.compareAndSet(false, true)) {
+                val path = String.format(Locale.US, "/hw?c=%d&s=%.1f", holdDir, holdSpeed)
+                fast.execute {
+                    try {
+                        request(path, FAST_TIMEOUT_MS)
+                    } finally {
+                        holdInFlight.set(false)
+                    }
+                }
+            }
+            hold.postDelayed(this, BEAT_MS)
+        }
+    }
 
     private val tiltHandler = Handler(Looper.getMainLooper())
     private var tiltRunning = false
@@ -49,9 +69,10 @@ class EspClient(
                     tiltLastBeat = now
                     val dir = tiltDir
                     val speed = tiltSpeed
-                    single.execute {
+                    fast.execute {
                         try {
-                            request(String.format(Locale.US, "/hw?c=%d&s=%.1f", dir, speed))
+                            request(String.format(Locale.US, "/hw?c=%d&s=%.1f", dir, speed),
+                                FAST_TIMEOUT_MS)
                         } finally {
                             tiltInFlight.set(false)
                         }
@@ -63,7 +84,7 @@ class EspClient(
     }
 
     fun get(path: String, log: Boolean = true, onResult: (String) -> Unit = {}) {
-        single.execute {
+        slow.execute {
             val r = request(path)
             main.post {
                 if (log) onLog("GET $path -> $r")
@@ -74,12 +95,10 @@ class EspClient(
 
     fun startHold(dir: Int) {
         cancelTilt()
-        hold.removeCallbacksAndMessages(null)
-        val token = ++holdToken
         holdDir = dir
         holding = true
         onLog("${if (dir > 0) "ход вверх" else "ход вниз"} ${fmtSpeed(holdSpeed)} мм/с")
-        beat(token, dir)
+        sendHold()
     }
 
     /** Текущая скорость хода (для индикации), мм/с. */
@@ -95,22 +114,17 @@ class EspClient(
         val next = Math.round((holdSpeed + step * HOLD_SPEED_STEP) * 10f) / 10f
         holdSpeed = next.coerceIn(HOLD_SPEED_MIN, max)
         onLog("скорость хода: ${fmtSpeed(holdSpeed)} мм/с")
-        if (holding) {
-            hold.removeCallbacksAndMessages(null)
-            beat(holdToken, holdDir)
-        }
+        if (holding) sendHold()
         return holdSpeed
     }
 
     /** Стоп всегда: снимает повторы хода и шлёт /hw?c=0, даже если хода не было. */
     fun stopHold(reason: String) {
         cancelTilt()
-        hold.removeCallbacksAndMessages(null)
-        holdToken++  // останавливает beat()
-        holding = false
+        cancelHold()
         onLog("стоп ($reason)")
-        single.execute {
-            val r = request("/hw?c=0")
+        fast.execute {
+            val r = request("/hw?c=0", FAST_TIMEOUT_MS)
             main.post { onLog("GET /hw?c=0 -> $r") }
         }
     }
@@ -160,18 +174,18 @@ class EspClient(
     fun stopTilt() {
         if (!tiltRunning) return
         cancelTilt()
-        single.execute { request("/hw?c=0") }
+        fast.execute { request("/hw?c=0", FAST_TIMEOUT_MS) }
     }
 
     fun shutdown() {
         cancelTilt()
         cancelHold()
-        single.shutdownNow()
+        fast.shutdownNow()
+        slow.shutdownNow()
     }
 
     private fun cancelHold() {
-        hold.removeCallbacksAndMessages(null)
-        holdToken++
+        hold.removeCallbacks(holdBeat)
         holding = false
     }
 
@@ -183,27 +197,24 @@ class EspClient(
         tiltLastBeat = 0L
     }
 
-    private fun beat(token: Int, dir: Int) {
-        if (token != holdToken) return
-        // Один запрос в полёте: если ESP медлит, не копим очередь.
-        if (holdInFlight.compareAndSet(false, true)) {
-            single.execute {
-                try {
-                    request(String.format(Locale.US, "/hw?c=%d&s=%.1f", dir, holdSpeed))
-                } finally {
-                    holdInFlight.set(false)
-                }
-            }
-        }
-        hold.postDelayed({ beat(token, dir) }, BEAT_MS)
+    /**
+     * Сразу отправить ход/новую скорость в быструю очередь и перезапустить
+     * heartbeat. Быстрая очередь одна и FIFO, поэтому старт, скорость и стоп
+     * исполняются в порядке вызовов, без гонок между собой.
+     */
+    private fun sendHold() {
+        val path = String.format(Locale.US, "/hw?c=%d&s=%.1f", holdDir, holdSpeed)
+        fast.execute { request(path, FAST_TIMEOUT_MS) }
+        hold.removeCallbacks(holdBeat)
+        hold.postDelayed(holdBeat, BEAT_MS)
     }
 
-    private fun request(path: String): String {
+    private fun request(path: String, timeoutMs: Int = SLOW_TIMEOUT_MS): String {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL("http://${host()}$path").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 1500
-                readTimeout = 1500
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 useCaches = false
             }
             val code = conn.responseCode
@@ -218,6 +229,8 @@ class EspClient(
     }
 
     companion object {
+        private const val FAST_TIMEOUT_MS = 700
+        private const val SLOW_TIMEOUT_MS = 1500
         const val BEAT_MS = 120L
         const val TILT_TICK_MS = 20L
         const val TILT_MAX_SPEED = 25f  // запасной предел, если ESP не ответил

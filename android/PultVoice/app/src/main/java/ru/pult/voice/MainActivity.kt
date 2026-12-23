@@ -47,6 +47,7 @@ import kotlin.math.roundToInt
 class MainActivity : Activity() {
 
     private lateinit var hostEdit: EditText
+    private lateinit var machineView: TextView
     private lateinit var statusView: TextView
     private lateinit var cmdView: TextView
     private lateinit var valuesView: TextView
@@ -54,9 +55,17 @@ class MainActivity : Activity() {
     private lateinit var tiltInfoView: TextView
     private lateinit var client: EspClient
     private val pollInFlight = AtomicBoolean(false)
+    private var lastMachinePoll = 0L
     private val pollRunnable = object : Runnable {
         override fun run() {
             pollData()
+            // Тип машины спрашиваем реже, чем /data: он меняется только при
+            // замене пульта, а каждый вопрос — кадр на полудуплексную шину.
+            val now = SystemClock.uptimeMillis()
+            if (now - lastMachinePoll >= MACHINE_POLL_MS) {
+                lastMachinePoll = now
+                refreshMachine()
+            }
             main.postDelayed(this, POLL_MS)
         }
     }
@@ -185,6 +194,20 @@ class MainActivity : Activity() {
             textSize = 18f
         }
         root.addView(hostEdit)
+
+        // Тип машины, на которую работает пульт: гидра, механика или РГМ.
+        // Приходит из ESP (/machine) — ESP спрашивает пульт при подключении.
+        machineView = TextView(this).apply {
+            text = "Тип машины: —"
+            textSize = 18f
+            setPadding(0, 6, 0, 2)
+            setTextColor(0xFF9E9E9E.toInt())
+        }
+        root.addView(machineView)
+        // Сменили адрес — сразу переспросить тип у нового ESP.
+        hostEdit.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) lastMachinePoll = 0L
+        }
 
         statusView = TextView(this).apply {
             text = "загрузка…"
@@ -382,7 +405,7 @@ class MainActivity : Activity() {
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
             bufSize)
-        val buf = ByteArray(3200)  // 100 мс при 16 кГц, 16 бит
+        val buf = ByteArray(640)  // 20 мс при 16 кГц, 16 бит: меньше задержка подачи в Vosk
         try {
             audio.startRecording()
             while (listening) {
@@ -426,20 +449,11 @@ class MainActivity : Activity() {
                 }
                 return@post
             }
-            // Если в одной фразе сначала ход, а потом «быстрее»/«медленнее»,
-            // скорость меняется не в тот же миг: ход сперва идёт на прежней,
-            // а через SPEED_CHANGE_DELAY_MS — на новой, уже на ходу.
-            var delay = 0L
-            var holdSeen = false
+            // Все команды фразы выполняются сразу, без задержки: ход
+            // стартует, и «быстрее»/«медленнее» меняет скорость на ходу.
             for (a in allowed) {
                 if (voiceArmed) armVoice()  // каждая команда перезапускает 30 с
-                if (a is VoiceCommand.Action.Hold) holdSeen = true
-                else if (holdSeen && (a is VoiceCommand.Action.Faster || a is VoiceCommand.Action.Slower)) {
-                    delay = SPEED_CHANGE_DELAY_MS
-                    holdSeen = false
-                }
-                val act = a
-                main.postDelayed({ runAction(act, text) }, delay)
+                runAction(a, text)
             }
         }
     }
@@ -529,6 +543,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        lastMachinePoll = 0L  // при возврате на экран тип спрашиваем сразу
         main.removeCallbacks(pollRunnable)
         main.post(pollRunnable)
         startListening()
@@ -549,6 +564,36 @@ class MainActivity : Activity() {
         client.get("/data", log = false) { resp ->
             pollInFlight.set(false)
             showValues(resp)
+        }
+    }
+
+    /** Спросить у ESP тип машины (1 — гидра, 2 — механика, 3 — РГМ). */
+    private fun refreshMachine() {
+        client.get("/machine", log = false) { resp -> showMachine(resp) }
+    }
+
+    /**
+     * Ответ /machine: «1 гидра» / «0 неизвестно». «0» — ESP ещё не получил
+     * ответ от пульта (спрашивает при каждом подключении); нечисловой ответ
+     * (нет связи, страница старой прошивки) показываем прочерком.
+     */
+    private fun showMachine(resp: String) {
+        val p = resp.trim().split(" ", limit = 2)
+        val code = p.getOrNull(0)?.toIntOrNull()
+        val name = p.getOrNull(1)?.trim().orEmpty()
+        when {
+            code != null && code in 1..3 -> {
+                machineView.text = "Тип машины: $name ($code)"
+                machineView.setTextColor(0xFF000000.toInt())
+            }
+            code == 0 -> {
+                machineView.text = "Тип машины: определяется…"
+                machineView.setTextColor(0xFF9E9E9E.toInt())
+            }
+            else -> {
+                machineView.text = "Тип машины: —"
+                machineView.setTextColor(0xFF9E9E9E.toInt())
+            }
         }
     }
 
@@ -583,15 +628,15 @@ class MainActivity : Activity() {
         private const val NO_LINK = "нет связи"
         private const val TAG = "PultVoice"
         private const val POLL_MS = 400L
+
+        /** Как часто переспрашивать тип машины (/machine), мс. */
+        private const val MACHINE_POLL_MS = 3000L
         private const val RESTART_DELAY_MS = 500L
 
         /** Сколько действует «маруся» после слова или последней команды. */
         private const val VOICE_ACTIVE_MS = 30_000L
         /** Сколько после конца озвучки не слушать её хвост. */
         private const val TTS_TAIL_MS = 600L
-
-        /** Задержка смены скорости в ходе, запущенном той же фразой («вниз быстрее»). */
-        private const val SPEED_CHANGE_DELAY_MS = 1000L
 
         /** Наклон: мёртвая зона и угол полной скорости, градусы от «ровно». */
         private const val TILT_DEADZONE_DEG = 3f

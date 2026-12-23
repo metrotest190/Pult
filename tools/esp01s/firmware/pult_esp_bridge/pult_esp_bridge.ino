@@ -230,6 +230,27 @@ float motionSpeedLimit() {
   return (hwMaxSpeed > 0.0f) ? hwMaxSpeed : (float)MOVE_SPEED_MAX;
 }
 
+// Тип машины: та же команда GET_GLOBAL_VARIABLE (0x02200002), но с ID
+// GLOBAL_VARIABLES_MACHINE_TYPE (0x00001003). 1 — гидра, 2 — механика,
+// 3 — РГМ. Проверяется при каждом подключении клиента: телефон показывает
+// тип на экране и сразу видит, на каком стенде работает.
+#define GLOBAL_VAR_MACHINE_TYPE 0x00001003u
+#define MACHINE_TYPE_REFRESH_MS 30000UL  // повтор, когда тип уже прочитан
+#define MACHINE_TYPE_RETRY_MS    2000UL  // повтор, пока тип не прочитан
+#define MACHINE_CONN_GAP_MS      5000UL  // не чаще раза в 5 с на подключение
+uint8_t hwMachineType = 0;       // 0 — ещё не прочитан
+uint32_t hwMachineTypeNext = 0;  // когда слать следующий запрос, millis
+uint32_t hwMachineTypeLast = 0;  // когда запросили последний раз, millis
+
+const char *machineTypeName(uint8_t t) {
+  switch (t) {
+    case 1: return "гидра";
+    case 2: return "механика";
+    case 3: return "РГМ";
+    default: return "неизвестно";
+  }
+}
+
 uint32_t crc32_zlib(const uint8_t *p, size_t n) {
   static uint32_t table[256];
   static bool ready = false;
@@ -396,6 +417,36 @@ void handleFrame(uint32_t cmd, const uint8_t *d, uint16_t len) {
         hwMaxSpeed = (float)v;
         hwMaxSpeedNext = millis() + 30000UL;
         Serial1.printf("макс. скорость хода: %.1f мм/с\n", hwMaxSpeed);
+      }
+    } else if (u32be(d) == GLOBAL_VAR_MACHINE_TYPE) {
+      // Ответ на GET_GLOBAL_VARIABLE(0x1003): 4 байта ID + значение
+      // (4 байта int/float или 8 байт double, big-endian).
+      uint16_t vlen = len - 4;
+      double v = 0.0;
+      bool ok = false;
+      if (vlen == 8) {
+        v = f64be(d + 4);
+        ok = isfinite(v);
+      } else if (vlen == 4) {
+        float f = f32be(d + 4);
+        if (isfinite(f) && f >= 1.0f && f <= 3.0f) {
+          v = f;
+          ok = true;
+        } else {
+          int32_t i = (int32_t)u32be(d + 4);
+          if (i >= 1 && i <= 3) {
+            v = (double)i;
+            ok = true;
+          }
+        }
+      }
+      if (ok && v >= 1.0 && v <= 3.0) {
+        uint8_t t = (uint8_t)(v + 0.5);
+        if (t != hwMachineType) {
+          hwMachineType = t;
+          Serial1.printf("тип машины: %s (%u)\n", machineTypeName(t), (unsigned)t);
+        }
+        hwMachineTypeNext = millis() + MACHINE_TYPE_REFRESH_MS;
       }
     }
     return;
@@ -586,6 +637,32 @@ void serviceHwMaxSpeed() {
   uint8_t data[4] = {0x00, 0x00, 0x40, 0x0D};  // 0x0000400D
   waitBusIdle(WIFI_CMD_BUS_QUIET_MS, WIFI_CMD_BUS_MAX_MS);
   ne_send(NE_CMD_GET_GLOBAL_VARIABLE, data, 4);
+}
+
+// Спросить у пульта тип машины (1 — гидра, 2 — механика, 3 — РГМ). Путь тот
+// же, что у максимальной скорости: без ответа повторяем раз в 2 с, с ответом
+// — раз в 30 с. Во время хода не спрашиваем, чтобы не мешать движению.
+void serviceMachineType() {
+  if (!readValid) return;  // шина ещё молчит — спрашивать не у кого
+  if (motionWatchdogActive || tcpMotionActive || forceDir) return;
+  unsigned long now = millis();
+  if (hwMachineTypeNext != 0 && (int32_t)(now - hwMachineTypeNext) < 0) return;
+  hwMachineTypeNext = now + ((hwMachineType > 0) ? MACHINE_TYPE_REFRESH_MS
+                                                : MACHINE_TYPE_RETRY_MS);
+  hwMachineTypeLast = now;
+  uint8_t data[4] = {0x00, 0x00, 0x10, 0x03};  // 0x00001003
+  waitBusIdle(WIFI_CMD_BUS_QUIET_MS, WIFI_CMD_BUS_MAX_MS);
+  ne_send(NE_CMD_GET_GLOBAL_VARIABLE, data, 4);
+}
+
+// Проверка типа машины при подключении клиента. Телефон опрашивает мост
+// каждые 400 мс, поэтому не чаще раза в секунду — иначе шина забьётся
+// запросами вместо телеметрии.
+void forceMachineTypeCheck() {
+  unsigned long now = millis();
+  if (hwMachineTypeLast != 0 &&
+      (int32_t)(now - hwMachineTypeLast) < (int32_t)MACHINE_CONN_GAP_MS) return;
+  hwMachineTypeNext = now;  // разрешить отправку на ближайшем витке loop()
 }
 
 // --- слежение за силой F --------------------------------------------
@@ -1193,6 +1270,7 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
              "peak_N %.4f\npeak_age_ms %lu\nfull_N %.4f\n"
              "speed_min %.1f\nspeed_max %.1f\nsent_speed %.1f\n"
              "move_speed_max %.1f\nhw_max_speed %.1f\n"
+             "machine_type %u\nmachine_name %s\n"
              "runs %lu\nstops %lu\nspeed_max_hits %lu\n"
              "mode %d\ndir %d\n"
              "impact %d\nimpact_armed %d\nwait_rest %d\n",
@@ -1205,6 +1283,7 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
              forcePeakValid ? (unsigned long)(millis() - forcePeakStamp) : 0UL,
              FORCE_FULL_N, FORCE_SPEED_MIN, FORCE_SPEED_MAX, forceSentSpeed,
              motionSpeedLimit(), hwMaxSpeed,
+             (unsigned)hwMachineType, machineTypeName(hwMachineType),
              (unsigned long)forceRunCount, (unsigned long)forceStopCount,
              (unsigned long)forceMaxSpeedHit,
              forceMode ? 1 : 0, forceDir,
@@ -1223,6 +1302,12 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
                readL, readF, readD, forceMode ? 1 : 0);
     else
       strcpy(body, "stale");
+    sendText(client, body);
+  } else if (req.startsWith("GET /machine")) {
+    // Тип машины для экрана смартфона: код и имя, например «1 гидра».
+    char body[32];
+    snprintf(body, sizeof body, "%u %s", (unsigned)hwMachineType,
+             machineTypeName(hwMachineType));
     sendText(client, body);
   } else if (req.startsWith("GET /ip")) {
     String body = "AP:  " + WiFi.softAPIP().toString() + "\n";
@@ -1258,6 +1343,7 @@ void serviceHttp() {
       httpClient = c;
       httpClient.setNoDelay(true);
       httpRequestStarted = millis();
+      forceMachineTypeCheck();  // новый клиент — уточнить тип машины
     }
     return;
   }
@@ -1344,6 +1430,7 @@ void loop() {
       tcpMotionActive = false;
       tcpFrameLen = 0;
       forceOff("подключён TCP-клиент");  // с ПК управляет клиент, не ESP
+      forceMachineTypeCheck();           // уточнить тип машины
       Serial1.println("мост: клиент подключён");
     }
   }
@@ -1370,6 +1457,7 @@ void loop() {
   pumpBus();
 
   serviceHwMaxSpeed();
+  serviceMachineType();  // тип машины (гидра/механика/РГМ) — для экрана телефона
   serviceForce();
   serviceHttp();
 }
