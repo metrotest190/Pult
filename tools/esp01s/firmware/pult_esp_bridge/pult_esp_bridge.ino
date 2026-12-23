@@ -390,9 +390,10 @@ void feedFrame(uint8_t *buf, uint16_t &len, uint8_t b,
 }
 
 void handleFrame(uint32_t cmd, const uint8_t *d, uint16_t len) {
-  // Ответ на GET_GLOBAL_VARIABLE(0x400D): 4 байта ID + значение
-  // (4 байта float/int или 8 байт double, big-endian).
-  if (cmd == NE_CMD_GET_GLOBAL_VARIABLE && len >= 8) {
+  // Ответ на GET_GLOBAL_VARIABLE(0x400D): 4 байта ID + значение.
+  // Длина значения разная: тип машины пульт отдаёт 2 байтами (uint16),
+  // максимальную скорость — 4 байтами int/float или 8 байтами double.
+  if (cmd == NE_CMD_GET_GLOBAL_VARIABLE && len >= 6) {
     if (u32be(d) == GLOBAL_VAR_MOVE_MAX_SPEED) {
       uint16_t vlen = len - 4;
       double v = 0.0;
@@ -419,14 +420,20 @@ void handleFrame(uint32_t cmd, const uint8_t *d, uint16_t len) {
         Serial1.printf("макс. скорость хода: %.1f мм/с\n", hwMaxSpeed);
       }
     } else if (u32be(d) == GLOBAL_VAR_MACHINE_TYPE) {
-      // Ответ на GET_GLOBAL_VARIABLE(0x1003): 4 байта ID + значение
-      // (4 байта int/float или 8 байт double, big-endian).
+      // Ответ на GET_GLOBAL_VARIABLE(0x1003): 4 байта ID + значение.
+      // На стенде пульт отдал 2 байта (uint16): 00 02 — механика.
       uint16_t vlen = len - 4;
       double v = 0.0;
       bool ok = false;
       if (vlen == 8) {
         v = f64be(d + 4);
         ok = isfinite(v);
+      } else if (vlen == 2) {
+        uint16_t u = ((uint16_t)d[4] << 8) | d[5];
+        if (u >= 1 && u <= 3) {
+          v = (double)u;
+          ok = true;
+        }
       } else if (vlen == 4) {
         float f = f32be(d + 4);
         if (isfinite(f) && f >= 1.0f && f <= 3.0f) {
