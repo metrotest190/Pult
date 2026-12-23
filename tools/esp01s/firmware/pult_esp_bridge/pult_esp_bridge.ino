@@ -75,6 +75,7 @@ uint32_t httpRequestStarted = 0;
 #define HTTP_REQUEST_TIMEOUT_MS 200UL
 bool motionWatchdogActive = false;
 int motionWatchdogDirection = 0;
+float motionWatchdogSpeed = 0.0f;  // скорость хода, которую сейчас знает плата
 uint32_t motionWatchdogDeadline = 0;
 
 // TCP-движение: клиент на 5000 не шлёт heartbeat, поэтому движение,
@@ -199,6 +200,18 @@ uint32_t nextStaReconnect = 0;
 
 // Скорость хода кнопкой, как в pult_sim (SPEED / SPEED_DIVISOR = 30 / 2).
 #define MOVE_SPEED 15.0
+// Скорость /hw?s=N, мм/с: 0 — стоп, больше предела — режется.
+// Предел берётся из настроек пульта: GET_GLOBAL_VARIABLE (0x02200002)
+// с ID GLOBAL_VARIABLES_CONST_DISPLACEMENT_MODE_MAX_SPEED (0x0000400D).
+// Пока пульт не ответил — запасное значение MOVE_SPEED_MAX.
+#define MOVE_SPEED_MAX 25.0
+#define NE_CMD_GET_GLOBAL_VARIABLE 0x02200002u
+#define GLOBAL_VAR_MOVE_MAX_SPEED 0x0000400Du
+float hwMaxSpeed = 0.0f;      // прочитано из пульта, 0 — ещё нет
+uint32_t hwMaxSpeedNext = 0;  // когда слать следующий запрос, millis
+float motionSpeedLimit() {
+  return (hwMaxSpeed > 0.0f) ? hwMaxSpeed : (float)MOVE_SPEED_MAX;
+}
 
 uint32_t crc32_zlib(const uint8_t *p, size_t n) {
   static uint32_t table[256];
@@ -291,6 +304,14 @@ float f32be(const uint8_t *p) {
   return f;
 }
 
+double f64be(const uint8_t *p) {
+  uint64_t bits = 0;
+  for (uint8_t i = 0; i < 8; i++) bits = (bits << 8) | p[i];
+  double d;
+  memcpy(&d, &bits, 8);
+  return d;
+}
+
 // Размер значения в зависимости от типа данных (Parser::tmHandler).
 uint8_t formatSize(uint8_t fmt) {
   switch (fmt) {
@@ -331,6 +352,37 @@ void feedFrame(uint8_t *buf, uint16_t &len, uint8_t b,
 }
 
 void handleFrame(uint32_t cmd, const uint8_t *d, uint16_t len) {
+  // Ответ на GET_GLOBAL_VARIABLE(0x400D): 4 байта ID + значение
+  // (4 байта float/int или 8 байт double, big-endian).
+  if (cmd == NE_CMD_GET_GLOBAL_VARIABLE && len >= 8) {
+    if (u32be(d) == GLOBAL_VAR_MOVE_MAX_SPEED) {
+      uint16_t vlen = len - 4;
+      double v = 0.0;
+      bool ok = false;
+      if (vlen == 8) {
+        v = f64be(d + 4);
+        ok = isfinite(v);
+      } else if (vlen == 4) {
+        float f = f32be(d + 4);
+        if (isfinite(f) && f >= 0.1f && f <= 1000.0f) {
+          v = f;
+          ok = true;
+        } else {
+          int32_t i = (int32_t)u32be(d + 4);
+          if (i > 0 && i <= 1000) {
+            v = (double)i;
+            ok = true;
+          }
+        }
+      }
+      if (ok && v > 0.0) {
+        hwMaxSpeed = (float)v;
+        hwMaxSpeedNext = millis() + 30000UL;
+        Serial1.printf("макс. скорость хода: %.1f мм/с\n", hwMaxSpeed);
+      }
+    }
+    return;
+  }
   if (cmd != TM_SYNC_CHANNELS || len < 3) return;
   uint8_t count = d[0];
   uint16_t chanLen = ((uint16_t)d[1] << 8) | d[2];
@@ -484,12 +536,19 @@ void armMotionWatchdog(int direction) {
 }
 
 void refreshMotionWatchdog(int direction, double speed = MOVE_SPEED) {
-  if (!motionWatchdogActive || motionWatchdogDirection != direction) {
+  if (!motionWatchdogActive || motionWatchdogDirection != direction ||
+      fabs(motionWatchdogSpeed - (float)speed) > 0.05f) {
     send_target(direction > 0 ? -DBL_MAX : DBL_MAX, speed);
+    motionWatchdogSpeed = (float)speed;
     armMotionWatchdog(direction);
   } else {
     motionWatchdogDeadline = millis() + MOTION_HEARTBEAT_MS;
   }
+}
+
+// Продлить сторож, не меняя направление и скорость (heartbeat слежения).
+void keepMotionWatchdog() {
+  if (motionWatchdogActive) motionWatchdogDeadline = millis() + MOTION_HEARTBEAT_MS;
 }
 
 void serviceMotionWatchdog() {
@@ -497,6 +556,19 @@ void serviceMotionWatchdog() {
       (int32_t)(millis() - motionWatchdogDeadline) >= 0) {
     stopMotionWatchdog();
   }
+}
+
+// Спросить у пульта максимальную скорость хода. Не мешает ходу и
+// TCP-мосту; без ответа повторяет запрос раз в 2 с, с ответом — раз в 30 с.
+void serviceHwMaxSpeed() {
+  if (!readValid) return;  // шина ещё молчит — спрашивать не у кого
+  if (motionWatchdogActive || tcpMotionActive || forceDir) return;
+  unsigned long now = millis();
+  if (hwMaxSpeedNext != 0 && (int32_t)(now - hwMaxSpeedNext) < 0) return;
+  hwMaxSpeedNext = now + ((hwMaxSpeed > 0.0f) ? 30000UL : 2000UL);
+  uint8_t data[4] = {0x00, 0x00, 0x40, 0x0D};  // 0x0000400D
+  waitBusIdle(WIFI_CMD_BUS_QUIET_MS, WIFI_CMD_BUS_MAX_MS);
+  ne_send(NE_CMD_GET_GLOBAL_VARIABLE, data, 4);
 }
 
 // --- слежение за силой F --------------------------------------------
@@ -649,13 +721,14 @@ void serviceForce() {
       forceSentSpeed = wantSpeed;
       forceSpeedStamp = millis();
       send_target(forceDir > 0 ? -DBL_MAX : DBL_MAX, wantSpeed);
+      motionWatchdogSpeed = wantSpeed;
       armMotionWatchdog(forceDir);
       forceBeatStamp = millis();
       Serial1.printf("сила: скорость -> %.1f мм/с (F %.3f Н)\n",
                      wantSpeed, readF);
     }
     if ((unsigned long)(millis() - forceBeatStamp) >= FORCE_HEARTBEAT_MS) {
-      refreshMotionWatchdog(forceDir);  // только продлевает срок, кадр не шлёт
+      keepMotionWatchdog();  // только продлевает срок, кадр не шлёт
       forceBeatStamp = millis();
     }
     return;
@@ -902,15 +975,31 @@ int paramC(const String &req) {
   return (p > 0) ? req.substring(p + 2).toInt() : 0;
 }
 
+// Скорость из параметра s= для /hw, мм/с: 0..предел из настроек пульта.
+// Без s= или с нечисловым значением — скорость кнопок MOVE_SPEED.
+float paramSpeed(const String &req) {
+  int p = req.indexOf("s=");
+  if (p < 0) return (float)MOVE_SPEED;
+  String val = req.substring(p + 2);
+  char c = val.length() ? val[0] : '\0';
+  if (!(isDigit((unsigned char)c) || c == '-' || c == '+' || c == '.'))
+    return (float)MOVE_SPEED;
+  float v = val.toFloat();  // берёт ведущее число, хвост не важен
+  if (v < 0.0f) v = 0.0f;
+  float limit = motionSpeedLimit();
+  return (v > limit) ? limit : v;
+}
+
 void handleHttpRequest(WiFiClient &client, const String &req) {
   if (req.startsWith("GET /hw")) {
     int value = paramC(req);
+    float speed = paramSpeed(req);
     forceOff("ручной ход");  // ручные кнопки главнее слежения за силой
-    if (value == 0) {
+    if (value == 0 || speed <= 0.0f) {
       stopMotionWatchdog();
       sendText(client, "stop");
     } else {
-      refreshMotionWatchdog(value > 0 ? 1 : -1);
+      refreshMotionWatchdog(value > 0 ? 1 : -1, speed);
       sendText(client, value > 0 ? "up" : "down");
     }
   } else if (req.startsWith("GET /test")) {
@@ -978,7 +1067,7 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
     // Всё для теста на стенде: период телеметрии, шум, пик силы, счётчики.
     // Буфер с запасом: если строка со всеми счётчиками не влезает, snprintf
     // молча обрежет её, и тест прочитает половину полей.
-    char body[768];
+    char body[1024];
     float noise = 0.0f;
     if (readValid) noise = fabs(readF - forceBaseline);
     snprintf(body, sizeof body,
@@ -988,6 +1077,7 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
              "delta %.4f\nspan_N %.4f\nquiet %d\n"
              "peak_N %.4f\npeak_age_ms %lu\nfull_N %.4f\n"
              "speed_min %.1f\nspeed_max %.1f\nsent_speed %.1f\n"
+             "move_speed_max %.1f\nhw_max_speed %.1f\n"
              "runs %lu\nstops %lu\nspeed_max_hits %lu\n"
              "mode %d\ndir %d\n",
              (unsigned long)tmFrames, (unsigned long)tmFreshPeriodMs,
@@ -998,9 +1088,15 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
              forcePeakN,
              forcePeakValid ? (unsigned long)(millis() - forcePeakStamp) : 0UL,
              FORCE_FULL_N, FORCE_SPEED_MIN, FORCE_SPEED_MAX, forceSentSpeed,
+             motionSpeedLimit(), hwMaxSpeed,
              (unsigned long)forceRunCount, (unsigned long)forceStopCount,
              (unsigned long)forceMaxSpeedHit,
              forceMode ? 1 : 0, forceDir);
+    sendText(client, body);
+  } else if (req.startsWith("GET /speed")) {
+    // Предел скорости /hw, мм/с: из настроек пульта или запасные 25.
+    char body[16];
+    snprintf(body, sizeof body, "%.1f", motionSpeedLimit());
     sendText(client, body);
   } else if (req.startsWith("GET /data")) {
     char body[48];
@@ -1155,6 +1251,7 @@ void loop() {
 
   pumpBus();
 
+  serviceHwMaxSpeed();
   serviceForce();
   serviceHttp();
 }
