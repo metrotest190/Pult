@@ -123,6 +123,20 @@ bool tcpMotionActive = false;
 #define FORCE_QUIET_SAMPLES      6       // сколько кадров смотреть размах
 #define FORCE_HEARTBEAT_MS    250UL   // перевзвод сторожа без кадров на шину
 #define FORCE_MAX_RUN_MS      20000UL // предохранитель от бесконечного хода
+// Одиночный удар: короткий всплеск силы. Ход от удара стартует с минимальной
+// скорости и за FORCE_IMPACT_RAMP_MS разгоняется до максимальной; возврат
+// силы к нулю его не останавливает — только следующий удар в любом
+// направлении. Если сила держится дольше FORCE_IMPACT_HOLD_MS — это
+// длительное нажатие, дальше работает обычное слежение за силой (1.5 с:
+// телеметрия идёт раз в ~0.3 с, короткий удар растягивается на 2–4 кадра).
+#define FORCE_IMPACT_HOLD_MS  1500UL
+#define FORCE_IMPACT_RAMP_MS  1000UL  // разгон от минимума до максимума
+// Одиночный импульс: удар может попасть в один кадр телеметрии и дать
+// отклонение меньше обычного порога запуска (шум 1.7 мН, удар ~3.4 мН).
+// Ловим его по скачку от предыдущего кадра; перед ударом сила была в покое.
+#define FORCE_IMPULSE_JUMP_N  0.0025f // порог скачка/отклонения для удара
+#define FORCE_IMPULSE_PREV_N  0.0015f // предыдущий кадр был у нуля
+#define FORCE_IMPACT_REST_N   0.003f  // сырая |F-ноль| в покое (шум до 0.0025 Н)
 #define FORCE_SETTLE_MS       150UL   // пауза после стопа перед новым запуском
 // Скорость хода в слежении. Телеметрия платы приходит ~3 Гц (медиана 300 мс),
 // поэтому за время между кадрами шток успевает проехать speed * задержку.
@@ -145,6 +159,9 @@ float forceSentSpeed = 0.0f;      // скорость, которую сейча
 uint32_t forceSpeedStamp = 0;     // когда скорость отправлялась последний раз
 bool forceHaveBaseline = false;
 int forceDir = 0;
+bool forceImpact = false;         // ход запущен одиночным ударом
+bool forceImpactArmed = false;    // ждём следующий удар (сила вернулась в покой)
+bool forceWaitRest = false;       // после удара-стопа сила ещё не вернулась в покой
 float forceBaseline = 0.0f;
 uint32_t forceStartStamp = 0;
 uint32_t forceBeatStamp = 0;
@@ -574,12 +591,17 @@ void serviceHwMaxSpeed() {
 // --- слежение за силой F --------------------------------------------
 
 // Остановить ход по силе и принять текущее F за новый ноль: после
-// возврата силы шток не должен тут же поехать обратно.
-void forceStop(const char *reason) {
+// возврата силы шток не должен тут же поехать обратно. При остановке
+// ударом (rebase=false) ноль не трогаем: удар ещё давит на датчик,
+// и ждём, пока сила вернётся в покой (forceWaitRest).
+void forceStop(const char *reason, bool rebase = true) {
   if (!forceDir) return;
   forceDir = 0;
+  forceImpact = false;
+  forceImpactArmed = false;
   stopMotionWatchdog();
-  forceBaseline = readF;
+  if (rebase) forceBaseline = readF;
+  else forceWaitRest = true;
   forceSmooth = 0.0f;
   forceSmoothValid = false;
   forceSentSpeed = 0.0f;
@@ -591,6 +613,7 @@ void forceStop(const char *reason) {
 
 void forceOff(const char *reason) {
   forceStop("выключение");
+  forceWaitRest = false;
   if (!forceMode) return;
   forceMode = false;
   forceHaveBaseline = false;
@@ -605,6 +628,23 @@ float forceSpeedFor(float delta) {
   float n = fabs(delta) / FORCE_FULL_N;
   if (n >= 1.0f) return FORCE_SPEED_MAX;
   return FORCE_SPEED_MIN + (FORCE_SPEED_MAX - FORCE_SPEED_MIN) * n;
+}
+
+// Скорость хода от удара: линейный разгон от FORCE_SPEED_MIN до
+// FORCE_SPEED_MAX за FORCE_IMPACT_RAMP_MS, но не выше предела пульта.
+float forceImpactSpeedAt(uint32_t elapsedMs) {
+  float limit = motionSpeedLimit();
+  float lo = (limit < FORCE_SPEED_MIN) ? limit : (float)FORCE_SPEED_MIN;
+  float hi = (limit < FORCE_SPEED_MAX) ? limit : (float)FORCE_SPEED_MAX;
+  if (elapsedMs >= FORCE_IMPACT_RAMP_MS) return hi;
+  return lo + (hi - lo) * ((float)elapsedMs / (float)FORCE_IMPACT_RAMP_MS);
+}
+
+// Резкий рост силы за один кадр: следующий удар или слабый одиночный импульс.
+bool forceImpulseRise(float delta, float step) {
+  return fabs(step) >= FORCE_IMPULSE_JUMP_N &&
+         fabs(delta) >= FORCE_IMPULSE_JUMP_N &&
+         fabs(delta) > fabs(delta - step);
 }
 
 // Вызывается каждый цикл: пока стенд стоит — следит за ростом F, пока
@@ -700,6 +740,56 @@ void serviceForce() {
   }
 
   if (forceDir) {
+    if (forceImpact) {
+      // Ход от удара. Ждём, пока сила вернётся в покой; если она ушла
+      // быстро (одиночный удар) — продолжаем на максимуме и ловим
+      // следующий удар. Если сила держится дольше FORCE_IMPACT_HOLD_MS —
+      // это длительное нажатие, переходим к обычному слежению ниже.
+      if (!forceImpactArmed) {
+        if (fabs(delta) <= FORCE_IMPACT_REST_N) {
+          forceImpactArmed = true;
+        } else if ((unsigned long)(millis() - forceStartStamp) >= FORCE_IMPACT_HOLD_MS) {
+          forceImpact = false;
+        }
+      }
+      if (forceImpact) {
+        // Следующий удар в любом направлении — стоп. Смотрим сырую силу,
+        // а не сглаженную: её хвост от первого удара ещё не опал. Если
+        // прошлый удар ещё не опал до покоя, новый узнаём по резкому
+        // нарастанию |F| за кадр.
+        bool nextImpact = forceImpactArmed ? (fabs(delta) >= FORCE_TRIGGER_N)
+            : (fabs(forceStep) >= FORCE_FAST_TRIGGER_N &&
+               fabs(delta) > fabs(delta - forceStep));
+        if (nextImpact) {
+          forceStop("следующий удар", false);
+          return;
+        }
+        // Плавный разгон: минимальная скорость -> максимальная за 1 с.
+        // Кадр шлём не чаще FORCE_SPEED_UPDATE_MS; на максимум выходим
+        // точно, даже если последний шаг меньше FORCE_SPEED_STEP.
+        if ((unsigned long)(millis() - forceSpeedStamp) >= FORCE_SPEED_UPDATE_MS) {
+          uint32_t elapsed = millis() - forceStartStamp;
+          float wantSpeed = forceImpactSpeedAt(elapsed);
+          bool needSend = fabs(wantSpeed - forceSentSpeed) >= FORCE_SPEED_STEP ||
+                          (elapsed >= FORCE_IMPACT_RAMP_MS && wantSpeed > forceSentSpeed);
+          if (needSend) {
+            if (elapsed >= FORCE_IMPACT_RAMP_MS) forceMaxSpeedHit++;
+            forceSentSpeed = wantSpeed;
+            forceSpeedStamp = millis();
+            send_target(forceDir > 0 ? -DBL_MAX : DBL_MAX, wantSpeed);
+            motionWatchdogSpeed = wantSpeed;
+            armMotionWatchdog(forceDir);
+            forceBeatStamp = millis();
+            Serial1.printf("сила: разгон -> %.1f мм/с\n", wantSpeed);
+          }
+        }
+        if ((unsigned long)(millis() - forceBeatStamp) >= FORCE_HEARTBEAT_MS) {
+          keepMotionWatchdog();  // только продлевает срок, кадр не шлёт
+          forceBeatStamp = millis();
+        }
+        return;
+      }
+    }
     // F вернулась к нулю — стенд останавливается.
     if (fabs(forceSmooth) <= FORCE_RELEASE_N) { forceStop("F вернулась к нулю"); return; }
     // Сила перескочила ноль в другую сторону — ход больше её не снимает.
@@ -738,22 +828,46 @@ void serviceForce() {
   if (motionWatchdogActive || tcpMotionActive) return;
   if ((int32_t)(millis() - forceResumeAt) < 0) return;
 
+  // После остановки ударом ждём, пока сила вернётся в покой, иначе
+  // затухающий удар сразу запустит новый ход. Но новый резкий удар
+  // должен запускать ход сразу, даже если хвост прошлого ещё не опал.
+  if (forceWaitRest) {
+    bool rest = fabs(delta) <= FORCE_IMPACT_REST_N;
+    if (rest || forceImpulseRise(delta, forceStep)) {
+      forceWaitRest = false;
+      // Хвост удара ещё мог остаться в сглаженном значении — сбрасываем
+      // его, иначе старый хвост сразу запустит новый ход.
+      forceSmooth = delta;
+      forceSmoothValid = true;
+      if (rest) return;
+    } else {
+      return;
+    }
+  }
+
   // Большой скачок силы запускает ход сразу, не дожидаясь сглаживания.
   // Дрейф нуля здесь уже сделан выше, общим для всех режимов.
-  if (fabs(forceSmooth) < FORCE_TRIGGER_N && fabs(delta) < FORCE_FAST_TRIGGER_N) {
+  // Одиночный слабый удар (один кадр) ловим по скачку от покоя: он может
+  // не дотянуть до обычных порогов 4/10 мН, но скачок от нуля виден.
+  bool impulseHit = forceImpulseRise(delta, forceStep) &&
+                    fabs(delta - forceStep) <= FORCE_IMPULSE_PREV_N;
+  if (!impulseHit &&
+      fabs(forceSmooth) < FORCE_TRIGGER_N && fabs(delta) < FORCE_FAST_TRIGGER_N) {
     return;
   }
 
   forceSmooth = delta;  // слежение за силой стартует с текущего значения
   forceDir = (delta > 0) ? forcePosDirection : -forcePosDirection;
+  forceImpact = true;   // сперва считаем, что это одиночный удар
+  forceImpactArmed = false;
   forceStartStamp = millis();
   forceBeatStamp = millis();
-  float speed = forceSpeedFor(delta);
+  float speed = forceImpactSpeedAt(0);  // удар — старт с минимальной скорости
   forceSentSpeed = speed;
   forceSpeedStamp = millis();
   forceRunCount++;
   refreshMotionWatchdog(forceDir, speed);  // отправит цель и взведёт сторож
-  Serial1.printf("сила: %.3f Н (сглаж. %.3f, ноль %.3f) -> %s %.1f мм/с\n",
+  Serial1.printf("сила: удар %.3f Н (сглаж. %.3f, ноль %.3f) -> %s %.1f мм/с\n",
                  readF, forceSmooth, forceBaseline,
                  forceDir > 0 ? "вверх" : "вниз", speed);
 }
@@ -1050,8 +1164,9 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
                                   : String("s=auto");
       sendText(client, body);
     } else if (paramC(req) != 0) {
+      if (forceDir) forceStop("перезапуск режима");
       forceMode = true;
-      forceDir = 0;
+      forceWaitRest = false;
       forceHaveBaseline = false;
       forceSmooth = 0.0f;
       forceSmoothValid = false;
@@ -1079,7 +1194,8 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
              "speed_min %.1f\nspeed_max %.1f\nsent_speed %.1f\n"
              "move_speed_max %.1f\nhw_max_speed %.1f\n"
              "runs %lu\nstops %lu\nspeed_max_hits %lu\n"
-             "mode %d\ndir %d\n",
+             "mode %d\ndir %d\n"
+             "impact %d\nimpact_armed %d\nwait_rest %d\n",
              (unsigned long)tmFrames, (unsigned long)tmFreshPeriodMs,
              (unsigned long)tmPeriodMs,
              (unsigned long)badValueCount,
@@ -1091,7 +1207,9 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
              motionSpeedLimit(), hwMaxSpeed,
              (unsigned long)forceRunCount, (unsigned long)forceStopCount,
              (unsigned long)forceMaxSpeedHit,
-             forceMode ? 1 : 0, forceDir);
+             forceMode ? 1 : 0, forceDir,
+             forceImpact ? 1 : 0, forceImpactArmed ? 1 : 0,
+             forceWaitRest ? 1 : 0);
     sendText(client, body);
   } else if (req.startsWith("GET /speed")) {
     // Предел скорости /hw, мм/с: из настроек пульта или запасные 25.
