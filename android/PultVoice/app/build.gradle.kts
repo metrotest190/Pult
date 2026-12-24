@@ -36,4 +36,6 @@ dependencies {
     // Vosk и JNA — строками с @aar, иначе Gradle может подтянуть лишний JNA.
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
+    // Постоянный WebSocket-канал к ESP (телеметрия push и команды).
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

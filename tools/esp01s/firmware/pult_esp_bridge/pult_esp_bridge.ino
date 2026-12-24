@@ -39,6 +39,8 @@
  */
 
 #include <ESP8266WiFi.h>
+#include <Hash.h>
+#include <base64.h>
 #include <float.h>
 #include <string.h>
 
@@ -52,12 +54,14 @@ const char *sta_ssid = "MT-18-JOB";      // Wi-Fi роутера, 2.4 ГГц
 const char *sta_pass = "888855552222";
 
 #define HTTP_PORT   80
+#define WS_PORT     81                   // WebSocket: push телеметрии и команды
 #define BRIDGE_PORT 5000
 #define LINK_BAUD   115200               // скорость USART1 пульта
 #define LOG_BAUD    74880                // GPIO2, второй USB-TTL
 #define LOG_TX_HEX  0                    // 1 - печатать каждый кадр в hex (медленно)
 
 WiFiServer httpServer(HTTP_PORT);
+WiFiServer wsServer(WS_PORT);
 WiFiServer bridgeServer(BRIDGE_PORT);
 WiFiClient bridge;
 // Принятый клиент моста. Отдельно от WiFiClient: его operator bool
@@ -69,6 +73,32 @@ WiFiClient httpClient;
 char httpRequest[512];
 uint16_t httpRequestLen = 0;
 uint32_t httpRequestStarted = 0;
+
+// WebSocket на отдельном порту: один постоянный клиент (телефон), push
+// телеметрии L/F/D сразу после приёма кадра и приём тех же команд, что по HTTP.
+// HTTP на порту 80 остаётся запасным каналом и для страницы пульта.
+#define WS_HANDSHAKE_TIMEOUT_MS 1500UL
+#define WS_PING_MS              15000UL
+#define WS_CLIENT_TIMEOUT_MS    30000UL // нет входящих данных (pong/ping) — клиент мёртв
+#define WS_RX_SIZE              384     // входящие кадры (команды короткие)
+#define WS_MAX_PAYLOAD          200
+#define WS_GUID                 "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WiFiClient wsClient;
+bool wsHandshaking = false;
+bool wsActive = false;
+char wsHandshake[512];
+uint16_t wsHandshakeLen = 0;
+uint32_t wsHandshakeStarted = 0;
+uint8_t wsRx[WS_RX_SIZE];
+uint16_t wsRxLen = 0;
+uint32_t wsLastPing = 0;
+uint32_t wsLastSeen = 0;
+uint32_t wsTmSeq = 0;
+uint32_t wsTxFrames = 0;
+uint32_t wsDropped = 0;
+
+void wsBroadcastTelemetry();
+void serviceWebSocket();
 
 // Motion watchdog: движение разрешено только при свежем heartbeat.
 #define MOTION_HEARTBEAT_MS  600UL
@@ -152,7 +182,7 @@ bool tcpMotionActive = false;
 #define FORCE_FULL_N          0.050f  // сила полной скорости, Н (фиксировано)
 #define FORCE_SPEED_UPDATE_MS 250UL   // как часто пересчитывать скорость на ходу
 #define FORCE_SPEED_STEP      0.5f    // переслать скорость, если изменилась на столько
-bool forceMode = false;
+bool forceMode = true;  // слежение включено сразу после старта; выключают ручные команды и /force?c=0
 int forcePosDirection = FORCE_POS_DIRECTION;  // можно поменять на ходу: /force?d=-1
 float forceSpeed = 0.0f;  // 0 - скорость по силе, >0 - фиксированная (/force?s=)
 float forceSentSpeed = 0.0f;      // скорость, которую сейчас знает плата
@@ -509,6 +539,10 @@ void handleFrame(uint32_t cmd, const uint8_t *d, uint16_t len) {
     tmFreshPrevStamp = now;
     tmFreshCount++;
   }
+  // Сразу отдать свежие L/F/D подключённому WebSocket-клиенту. Отправка
+  // неблокирующая: при занятом буфере кадр ждёт в очереди, цикл ESP
+  // и шина не ждут телефон.
+  wsBroadcastTelemetry();
 }
 
 void parseByte(uint8_t b) {
@@ -1122,6 +1156,7 @@ bool writeBody(WiFiClient &client, const char *data, size_t len) {
     if (room <= 0) {
       pumpBus();
       serviceMotionWatchdog();
+      serviceWebSocket();  // команды по WS не ждут медленного HTTP-клиента
       delay(1);
       continue;
     }
@@ -1132,6 +1167,7 @@ bool writeBody(WiFiClient &client, const char *data, size_t len) {
     sent += chunk;
     pumpBus();
     serviceMotionWatchdog();
+    serviceWebSocket();
   }
   return true;
 }
@@ -1188,34 +1224,45 @@ float paramSpeed(const String &req) {
   return (v > limit) ? limit : v;
 }
 
-void handleHttpRequest(WiFiClient &client, const String &req) {
+// Общий обработчик команд: его используют и HTTP (резерв), и WebSocket.
+// Возвращает true и кладёт ответ в out, если путь известен; false — это
+// запрос страницы пульта по HTTP.
+bool handleCommand(const String &req, String &out) {
   if (req.startsWith("GET /hw")) {
     int value = paramC(req);
     float speed = paramSpeed(req);
     forceOff("ручной ход");  // ручные кнопки главнее слежения за силой
     if (value == 0 || speed <= 0.0f) {
       stopMotionWatchdog();
-      sendText(client, "stop");
+      out = "stop";
     } else {
       refreshMotionWatchdog(value > 0 ? 1 : -1, speed);
-      sendText(client, value > 0 ? "up" : "down");
+      out = (value > 0) ? "up" : "down";
     }
-  } else if (req.startsWith("GET /test")) {
+    return true;
+  }
+  if (req.startsWith("GET /test")) {
     bool on = paramC(req) != 0;
     if (!on) stopMotionWatchdog();
     send_cmd(on ? NE_CMD_START_TEST : NE_CMD_STOP_TEST);
-    sendText(client, on ? "start" : "stop");
-  } else if (req.startsWith("GET /zero")) {
+    out = on ? "start" : "stop";
+    return true;
+  }
+  if (req.startsWith("GET /zero")) {
     forceOff("возврат к 0");
     stopMotionWatchdog();
     send_target(0.0);
-    sendText(client, "zero");
-  } else if (req.startsWith("GET /cal")) {
+    out = "zero";
+    return true;
+  }
+  if (req.startsWith("GET /cal")) {
     forceOff("обнуление");
     stopMotionWatchdog();
     send_zero();
-    sendText(client, "zeroed");
-  } else if (req.startsWith("GET /force")) {
+    out = "zeroed";
+    return true;
+  }
+  if (req.startsWith("GET /force")) {
     // /force — состояние, /force?c=1 — включить, /force?c=0 — выключить.
     // /force?d=1|-1 — куда ехать при F > нуля (1 — вверх), без перепрошивки.
     // /force?s=N — фиксированная скорость слежения, мм/с; s=0 — снова по силе.
@@ -1246,7 +1293,7 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
       body += " ";
       body += (forceSpeed > 0.0f) ? ("s=" + String(forceSpeed, 1))
                                   : String("s=auto");
-      sendText(client, body);
+      out = body;
     } else if (paramC(req) != 0) {
       if (forceDir) forceStop("перезапуск режима");
       forceMode = true;
@@ -1257,12 +1304,14 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
       forceResumeAt = 0;
       forceBaselineStamp = millis();
       Serial1.println("сила: режим включён");
-      sendText(client, "on");
+      out = "on";
     } else {
       forceOff("с страницы");
-      sendText(client, "off");
+      out = "off";
     }
-  } else if (req.startsWith("GET /stats")) {
+    return true;
+  }
+  if (req.startsWith("GET /stats")) {
     // Всё для теста на стенде: период телеметрии, шум, пик силы, счётчики.
     // Буфер с запасом: если строка со всеми счётчиками не влезает, snprintf
     // молча обрежет её, и тест прочитает половину полей.
@@ -1280,7 +1329,8 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
              "machine_type %u\nmachine_name %s\n"
              "runs %lu\nstops %lu\nspeed_max_hits %lu\n"
              "mode %d\ndir %d\n"
-             "impact %d\nimpact_armed %d\nwait_rest %d\n",
+             "impact %d\nimpact_armed %d\nwait_rest %d\n"
+    "ws_active %d\nws_tx %lu\nws_dropped %lu\n",
              (unsigned long)tmFrames, (unsigned long)tmFreshPeriodMs,
              (unsigned long)tmPeriodMs,
              (unsigned long)badValueCount,
@@ -1295,36 +1345,288 @@ void handleHttpRequest(WiFiClient &client, const String &req) {
              (unsigned long)forceMaxSpeedHit,
              forceMode ? 1 : 0, forceDir,
              forceImpact ? 1 : 0, forceImpactArmed ? 1 : 0,
-             forceWaitRest ? 1 : 0);
-    sendText(client, body);
-  } else if (req.startsWith("GET /speed")) {
+             forceWaitRest ? 1 : 0,
+             wsActive ? 1 : 0, (unsigned long)wsTxFrames,
+             (unsigned long)wsDropped);
+    out = body;
+    return true;
+  }
+  if (req.startsWith("GET /speed")) {
     // Предел скорости /hw, мм/с: из настроек пульта или запасные 25.
     char body[16];
     snprintf(body, sizeof body, "%.1f", motionSpeedLimit());
-    sendText(client, body);
-  } else if (req.startsWith("GET /data")) {
+    out = body;
+    return true;
+  }
+  if (req.startsWith("GET /data")) {
     char body[48];
     if (readValid && (unsigned long)(millis() - readStamp) < 2000)
       snprintf(body, sizeof body, "live %.3f %.3f %.3f %d",
                readL, readF, readD, forceMode ? 1 : 0);
     else
       strcpy(body, "stale");
-    sendText(client, body);
-  } else if (req.startsWith("GET /machine")) {
+    out = body;
+    return true;
+  }
+  if (req.startsWith("GET /machine")) {
     // Тип машины для экрана смартфона: код и имя, например «1 гидра».
     char body[32];
     snprintf(body, sizeof body, "%u %s", (unsigned)hwMachineType,
              machineTypeName(hwMachineType));
-    sendText(client, body);
-  } else if (req.startsWith("GET /ip")) {
+    out = body;
+    return true;
+  }
+  if (req.startsWith("GET /ip")) {
     String body = "AP:  " + WiFi.softAPIP().toString() + "\n";
     body += "STA: " + (WiFi.status() == WL_CONNECTED
                            ? WiFi.localIP().toString()
                            : String("нет связи")) + "\n";
     body += "мост: порт " + String(BRIDGE_PORT);
-    sendText(client, body);
+    out = body;
+    return true;
+  }
+  return false;
+}
+
+void handleHttpRequest(WiFiClient &client, const String &req) {
+  String out;
+  if (handleCommand(req, out)) sendText(client, out);
+  else sendPage(client);
+}
+
+// --- WebSocket: порт 81 ----------------------------------------------------
+// Сервер минимальный, без внешних библиотек: только Upgrade, текстовые
+// кадры, ping/pong и close. Один клиент — телефон; HTTP на 80 не занят им
+// и остаётся резервом.
+void wsStopClient() {
+  if (wsClient) wsClient.stop();
+  wsActive = false;
+  wsHandshaking = false;
+  wsHandshakeLen = 0;
+  wsRxLen = 0;
+}
+
+bool wsSendFrame(uint8_t opcode, const uint8_t *data, size_t len) {
+  if (!wsActive || !wsClient.connected()) return false;
+  if (len > 65000) return false;
+  uint8_t head[4];
+  size_t h = 0;
+  head[h++] = (uint8_t)(0x80 | (opcode & 0x0F));
+  if (len < 126) {
+    head[h++] = (uint8_t)len;
   } else {
-    sendPage(client);
+    head[h++] = 126;
+    head[h++] = (uint8_t)(len >> 8);
+    head[h++] = (uint8_t)(len & 0xFF);
+  }
+  // Неблокирующе: если буфер сокета полон, кадр отбрасывается.
+  if (wsClient.availableForWrite() < h + len) return false;
+  wsClient.write(head, h);
+  if (len) wsClient.write(data, len);
+  return true;
+}
+
+bool wsSendText(const char *s) {
+  return wsSendFrame(0x1, (const uint8_t *)s, strlen(s));
+}
+
+// Сразу отдать свежие L/F/D клиенту. Если буфер сокета занят, кадр
+// пропускается: следующая телеметрия придёт через ~40 мс уже новее.
+void wsBroadcastTelemetry() {
+  if (!wsActive || !wsClient.connected()) return;
+  char body[64];
+  wsTmSeq++;
+  snprintf(body, sizeof body, "live %.3f %.3f %.3f %d seq=%lu",
+           readL, readF, readD, forceMode ? 1 : 0, (unsigned long)wsTmSeq);
+  if (wsSendText(body)) wsTxFrames++;
+  else wsDropped++;
+}
+
+void wsHandleCommand(const String &msg) {
+  String m = msg;
+  m.trim();
+  if (!m.length()) return;
+  String out = "err";
+  if (m.startsWith("/")) {
+    if (!handleCommand("GET " + m, out)) out = "err";
+  } else if (m.startsWith("GET ")) {
+    if (!handleCommand(m, out)) out = "err";
+  }
+  // Ответ не влез в буфер сокета — закрываем канал: телефон переподключится
+  // и повторит команду по HTTP, иначе ответы на команды сдвинулись бы.
+  if (!wsSendText(out.c_str())) wsStopClient();
+}
+
+void wsClose(uint16_t code) {
+  uint8_t p[2] = { (uint8_t)(code >> 8), (uint8_t)code };
+  wsSendFrame(0x8, p, 2);
+  wsStopClient();
+}
+
+void wsParseFrames() {
+  while (wsActive && wsRxLen >= 2) {
+    uint8_t b0 = wsRx[0];
+    uint8_t b1 = wsRx[1];
+    bool fin = (b0 & 0x80) != 0;
+    uint8_t opcode = b0 & 0x0F;
+    bool masked = (b1 & 0x80) != 0;
+    uint32_t plen = b1 & 0x7F;
+    uint16_t pos = 2;
+    if (plen == 126) {
+      if (wsRxLen < 4) return;
+      plen = ((uint32_t)wsRx[2] << 8) | wsRx[3];
+      pos = 4;
+    } else if (plen == 127) {
+      wsClose(1009);
+      return;
+    }
+    if (!masked) {  // кадры клиента обязаны быть замаскированы
+      wsClose(1002);
+      return;
+    }
+    if (plen > WS_MAX_PAYLOAD) {
+      wsClose(1009);
+      return;
+    }
+    if ((uint32_t)wsRxLen < (uint32_t)pos + 4u + plen) return;
+    uint8_t mask[4] = { wsRx[pos], wsRx[pos + 1], wsRx[pos + 2], wsRx[pos + 3] };
+    pos += 4;
+    uint8_t payload[WS_MAX_PAYLOAD + 1];
+    for (uint32_t i = 0; i < plen; i++) payload[i] = wsRx[pos + i] ^ mask[i & 3];
+    payload[plen] = 0;
+    uint16_t total = (uint16_t)(pos + plen);
+    memmove(wsRx, wsRx + total, wsRxLen - total);
+    wsRxLen = (uint16_t)(wsRxLen - total);
+    if (!fin) {
+      wsClose(1003);
+      return;
+    }
+    if (opcode == 0x8) {
+      wsSendFrame(0x8, payload, 0);
+      wsStopClient();
+      return;
+    }
+    if (opcode == 0x9) {
+      wsSendFrame(0xA, payload, plen);
+      continue;
+    }
+    if (opcode == 0xA) continue;
+    if (opcode == 0x1) {
+      String msg;
+      msg.reserve(plen);
+      for (uint32_t i = 0; i < plen; i++) msg += (char)payload[i];
+      wsHandleCommand(msg);
+    }
+  }
+}
+
+void wsRejectHandshake() {
+  wsClient.print("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+  wsStopClient();
+}
+
+void wsHandleHandshake() {
+  String req(wsHandshake);
+  int kp = req.indexOf("Sec-WebSocket-Key:");
+  if (!req.startsWith("GET ") || kp < 0 || req.indexOf("Upgrade:") < 0) {
+    wsRejectHandshake();
+    return;
+  }
+  int ks = kp + (int)strlen("Sec-WebSocket-Key:");
+  int ke = req.indexOf("\r\n", ks);
+  String key = req.substring(ks, ke < 0 ? req.length() : ke);
+  key.trim();
+  if (!key.length()) {
+    wsRejectHandshake();
+    return;
+  }
+  uint8_t hash[20];
+  sha1(key + String(WS_GUID), hash);
+  String accept = base64::encode(hash, 20, false);
+  String resp = "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+  wsClient.write((const uint8_t *)resp.c_str(), resp.length());
+  wsActive = true;
+  wsHandshaking = false;
+  wsHandshakeLen = 0;
+  wsRxLen = 0;
+  wsLastPing = millis();
+  wsLastSeen = millis();
+  forceMachineTypeCheck();
+  Serial1.println("ws: клиент подключён");
+  if (readValid && (unsigned long)(millis() - readStamp) < 2000)
+    wsBroadcastTelemetry();
+}
+
+void serviceWebSocket() {
+  // Новый клиент (телефон переподключился) важнее старого: иначе показания
+  // ждали бы таймаута мёртвого соединения.
+  WiFiClient next = wsServer.available();
+  if (next) {
+    if (wsActive || wsHandshaking) {
+      Serial1.println("ws: новый клиент, старый закрыт");
+      wsStopClient();
+    }
+    wsClient = next;
+    wsClient.setNoDelay(true);
+    wsHandshaking = true;
+    wsHandshakeLen = 0;
+    wsHandshakeStarted = millis();
+    wsLastSeen = millis();
+  }
+  if (wsActive) {
+    if (!wsClient.connected()) {
+      Serial1.println("ws: клиент отключился");
+      wsStopClient();
+      return;
+    }
+    while (wsClient.available() && wsRxLen < WS_RX_SIZE) {
+      int v = wsClient.read();
+      if (v < 0) break;
+      wsRx[wsRxLen++] = (uint8_t)v;
+      wsLastSeen = millis();
+    }
+    wsParseFrames();
+    if (!wsActive) return;
+    if (wsRxLen >= WS_RX_SIZE) {  // кадр не разобран и буфер полон — мусор
+      wsClose(1009);
+      return;
+    }
+    uint32_t now = millis();
+    if ((uint32_t)(now - wsLastPing) >= WS_PING_MS) {
+      wsLastPing = now;
+      wsSendFrame(0x9, NULL, 0);
+    }
+    if ((uint32_t)(now - wsLastSeen) >= WS_CLIENT_TIMEOUT_MS) {
+      Serial1.println("ws: таймаут клиента");
+      wsStopClient();
+    }
+    return;
+  }
+  if (!wsHandshaking) return;
+  if (!wsClient.connected()) {
+    wsStopClient();
+    return;
+  }
+  while (wsClient.available() && wsHandshakeLen < sizeof(wsHandshake) - 1) {
+    int v = wsClient.read();
+    if (v < 0) break;
+    wsHandshake[wsHandshakeLen++] = (char)v;
+    if (wsHandshakeLen >= 4 &&
+        wsHandshake[wsHandshakeLen - 4] == '\r' &&
+        wsHandshake[wsHandshakeLen - 3] == '\n' &&
+        wsHandshake[wsHandshakeLen - 2] == '\r' &&
+        wsHandshake[wsHandshakeLen - 1] == '\n') {
+      wsHandshake[wsHandshakeLen] = '\0';
+      wsHandleHandshake();
+      return;
+    }
+  }
+  if ((uint32_t)(millis() - wsHandshakeStarted) >= WS_HANDSHAKE_TIMEOUT_MS ||
+      wsHandshakeLen >= sizeof(wsHandshake) - 1) {
+    wsStopClient();
   }
 }
 
@@ -1405,9 +1707,11 @@ void setup() {
 
   httpServer.setNoDelay(true);
   httpServer.begin();
+  wsServer.setNoDelay(true);
+  wsServer.begin();
   bridgeServer.setNoDelay(true);
   bridgeServer.begin();
-  Serial1.println("HTTP 80 готов, мост 5000 готов");
+  Serial1.println("HTTP 80, WS 81, мост 5000 готовы");
 }
 
 void loop() {
@@ -1462,6 +1766,9 @@ void loop() {
   }
 
   pumpBus();
+  // WebSocket (push L/F/D и команды) — первым после шины: HTTP-ответ
+  // медленному клиенту не должен задерживать обратную связь.
+  serviceWebSocket();
 
   serviceHwMaxSpeed();
   serviceMachineType();  // тип машины (гидра/механика/РГМ) — для экрана телефона

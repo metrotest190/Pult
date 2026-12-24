@@ -3,6 +3,8 @@ package ru.pult.voice
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -18,8 +20,11 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.text.InputType
 import android.util.Log
+import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONArray
@@ -40,9 +45,12 @@ import kotlin.math.roundToInt
  * Слово «маруся» включает голосовое управление на 30 секунд; каждая
  * выполненная команда перезапускает таймер. «Стоп» работает всегда,
  * с кодовым словом и без него. Распознавание — Vosk офлайн с грамматикой
- * (VoiceCommand.GRAMMAR), команды уходят на ESP обычными HTTP-запросами,
- * как со страницы пульта. Плюс управление наклоном: верх телефона вниз —
+ * (VoiceCommand.GRAMMAR), команды уходят на ESP по постоянному WebSocket,
+ * а при недоступности канала — обычными HTTP-запросами, как со страницы
+ * пульта. L/F/D приходят push-кадрами сразу после телеметрии пульта.
+ * Плюс управление наклоном: верх телефона вниз —
  * траверса вниз, вверх — вверх, скорость зависит от угла наклона.
+ * Вторая страница «Показания» показывает L индикатором уровня и F стрелочной шкалой.
  */
 class MainActivity : Activity() {
 
@@ -53,12 +61,21 @@ class MainActivity : Activity() {
     private lateinit var valuesView: TextView
     private lateinit var tiltBtn: Button
     private lateinit var tiltInfoView: TextView
+    private lateinit var mainPage: LinearLayout
+    private lateinit var gaugesPage: LinearLayout
+    private lateinit var levelL: LevelIndicatorView
+    private lateinit var gaugeF: GaugeView
+    private var showingGauges = false
+    private var lastValuesAt = 0L
     private lateinit var client: EspClient
     private val pollInFlight = AtomicBoolean(false)
     private var lastMachinePoll = 0L
     private val pollRunnable = object : Runnable {
         override fun run() {
-            pollData()
+            // Пока WebSocket даёт свежие push-кадры L/F/D, HTTP /data не нужен;
+            // при обрыве или паузе канала опрос продолжает работать как раньше.
+            val streaming = client.isTelemetryStreaming()
+            if (!streaming) pollData()
             // Тип машины спрашиваем реже, чем /data: он меняется только при
             // замене пульта, а каждый вопрос — кадр на полудуплексную шину.
             val now = SystemClock.uptimeMillis()
@@ -66,7 +83,9 @@ class MainActivity : Activity() {
                 lastMachinePoll = now
                 refreshMachine()
             }
-            main.postDelayed(this, POLL_MS)
+            // Без push-канала опрашиваем /data чаще (200 мс), чтобы показания
+            // не отставали; при активном WebSocket /data не нужен.
+            main.postDelayed(this, if (streaming) POLL_MS else FALLBACK_POLL_MS)
         }
     }
     private var tts: TextToSpeech? = null
@@ -144,6 +163,7 @@ class MainActivity : Activity() {
         client = EspClient(
             host = { hostEdit.text.toString().trim().ifEmpty { DEFAULT_HOST } },
             onLog = { setStatus(it) },
+            onData = { showValues(it) },
         )
         client.refreshMaxSpeed()
 
@@ -179,12 +199,15 @@ class MainActivity : Activity() {
         initModel()
     }
 
-    private fun buildUi(): LinearLayout {
-        val root = LinearLayout(this).apply {
+    private fun buildUi(): FrameLayout {
+        val density = resources.displayMetrics.density
+        val container = FrameLayout(this)
+        val main = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(28, 28, 28, 28)
         }
-        root.addView(TextView(this).apply {
+        mainPage = main
+        main.addView(TextView(this).apply {
             text = "ESP, адрес:"
             textSize = 14f
         })
@@ -193,7 +216,7 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             textSize = 18f
         }
-        root.addView(hostEdit)
+        main.addView(hostEdit)
 
         // Тип машины, на которую работает пульт: гидра, механика или РГМ.
         // Приходит из ESP (/machine) — ESP спрашивает пульт при подключении.
@@ -203,10 +226,13 @@ class MainActivity : Activity() {
             setPadding(0, 6, 0, 2)
             setTextColor(0xFF9E9E9E.toInt())
         }
-        root.addView(machineView)
+        main.addView(machineView)
         // Сменили адрес — сразу переспросить тип у нового ESP.
         hostEdit.setOnFocusChangeListener { _, hasFocus ->
-            if (!hasFocus) lastMachinePoll = 0L
+            if (!hasFocus) {
+                lastMachinePoll = 0L
+                if (::client.isInitialized) client.onHostChanged()
+            }
         }
 
         statusView = TextView(this).apply {
@@ -214,7 +240,7 @@ class MainActivity : Activity() {
             textSize = 15f
             setPadding(0, 8, 0, 8)
         }
-        root.addView(statusView, LinearLayout.LayoutParams(
+        main.addView(statusView, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         // Индикация принятой команды: зелёная полоса вместо голосового подтверждения.
@@ -226,22 +252,36 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF2E7D32.toInt())
             visibility = android.view.View.INVISIBLE
         }
-        root.addView(cmdView, LinearLayout.LayoutParams(
+        main.addView(cmdView, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = (8 * resources.displayMetrics.density).toInt()
             bottomMargin = (8 * resources.displayMetrics.density).toInt()
         })
 
         // Живые показания с ESP (/data): L — перемещение, F — сила, D — деформация.
+        // Рядом кнопка второй страницы со стрелочными индикаторами L и F.
+        val valuesRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         valuesView = TextView(this).apply {
             text = "L, мм: —\nF, Н: —\nD, %: —"
             textSize = 15f
+            typeface = Typeface.MONOSPACE
             setPadding(0, 4, 0, 4)
         }
-        root.addView(valuesView)
+        valuesRow.addView(valuesView, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        valuesRow.addView(Button(this).apply {
+            text = "Показания →"
+            textSize = 14f
+            isAllCaps = false
+            setOnClickListener { showPage(true) }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, (44 * density).toInt()))
+        main.addView(valuesRow)
 
         // Кнопки команд: по одной на действие, сетка в два столбца без прокрутки.
-        val density = resources.displayMetrics.density
         for (row in VoiceCommand.BUTTONS.chunked(2)) {
             val rowView = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for ((phrase, action) in row) {
@@ -259,7 +299,7 @@ class MainActivity : Activity() {
                 // Пустая ячейка, чтобы одинокая кнопка занимала половину строки.
                 rowView.addView(LinearLayout(this), LinearLayout.LayoutParams(0, 1, 1f))
             }
-            root.addView(rowView)
+            main.addView(rowView)
         }
 
         // Управление наклоном: включается кнопкой, положение в момент включения — «ровно».
@@ -269,7 +309,7 @@ class MainActivity : Activity() {
             isAllCaps = false
             setOnClickListener { if (tiltEnabled) disableTilt() else enableTilt() }
         }
-        root.addView(tiltBtn, LinearLayout.LayoutParams(
+        main.addView(tiltBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, (44 * density).toInt()).apply {
             topMargin = (4 * density).toInt()
         })
@@ -279,7 +319,7 @@ class MainActivity : Activity() {
             textSize = 14f
             setPadding(0, 2, 0, 2)
         }
-        root.addView(tiltInfoView)
+        main.addView(tiltInfoView)
 
         val stopBtn = Button(this).apply {
             text = "СТОП"
@@ -291,11 +331,96 @@ class MainActivity : Activity() {
                 client.stopHold("кнопка СТОП")
             }
         }
-        root.addView(stopBtn, LinearLayout.LayoutParams(
+        main.addView(stopBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 150).apply {
             topMargin = 8
         })
-        return root
+
+        // Вторая страница: индикатор уровня L и стрелочная шкала F.
+        gaugesPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * density).toInt(), (16 * density).toInt(),
+                (20 * density).toInt(), (16 * density).toInt())
+            setBackgroundColor(0xFFFFFFFF.toInt())
+            visibility = View.GONE
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(Button(this).apply {
+            text = "← Управление"
+            textSize = 15f
+            isAllCaps = false
+            setOnClickListener { showPage(false) }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, (44 * density).toInt()))
+        topRow.addView(TextView(this).apply {
+            text = "Показания"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(0xFF000000.toInt())
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        gaugesPage.addView(topRow)
+
+        levelL = LevelIndicatorView(this).apply {
+            configure(
+                minValue = -300f, maxValue = 300f,
+                title = "ПЕРЕМЕЩЕНИЕ L",
+                label = "L", unit = "мм",
+                accentColor = 0xFF1B5E9B.toInt(),
+                valueDecimals = 1,
+            )
+            background = gaugeCard(0xFFF3E8D5.toInt(), density, 0xFFD6BE96.toInt())
+        }
+        gaugeF = GaugeView(this).apply {
+            configure(
+                minValue = -150f, maxValue = 150f,
+                startAngle = 135f, sweepAngle = 270f,
+                title = "СИЛА",
+                label = "F", unit = "мН",
+                accentColor = 0xFFB5470B.toInt(),
+                tickCount = 6, labelDecimals = 0, valueDecimals = 1,
+            )
+            background = gaugeCard(0xFFF3E8D5.toInt(), density, 0xFFD6BE96.toInt())
+        }
+        gaugesPage.addView(levelL, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+            setMargins(0, (8 * density).toInt(), 0, (6 * density).toInt())
+        })
+        gaugesPage.addView(gaugeF, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+            setMargins(0, (6 * density).toInt(), 0, (4 * density).toInt())
+        })
+
+        container.addView(main, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        container.addView(gaugesPage, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        return container
+    }
+
+    private fun gaugeCard(
+        color: Int,
+        density: Float,
+        strokeColor: Int = 0xFFDDE3EA.toInt(),
+    ): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = 18f * density
+        setStroke((1f * density).toInt(), strokeColor)
+    }
+
+    private fun showPage(gauges: Boolean) {
+        if (showingGauges == gauges) return
+        showingGauges = gauges
+        if (gauges) disableTilt()
+        mainPage.visibility = if (gauges) View.GONE else View.VISIBLE
+        gaugesPage.visibility = if (gauges) View.VISIBLE else View.GONE
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (showingGauges) showPage(false) else super.onBackPressed()
     }
 
     private fun enableTilt() {
@@ -558,7 +683,7 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
-    /** Опросить /data и показать L, F, D цифрами; без записи в строку статуса. */
+    /** Резервный опрос /data по HTTP, когда WebSocket не даёт свежих кадров. */
     private fun pollData() {
         if (!pollInFlight.compareAndSet(false, true)) return
         client.get("/data", log = false) { resp ->
@@ -598,14 +723,30 @@ class MainActivity : Activity() {
     }
 
     private fun showValues(resp: String) {
+        // Показания приходят ~24 раза в секунду; на экране обновляем не чаще
+        // раза в секунду, иначе цифры не прочитать.
+        val now = SystemClock.uptimeMillis()
+        if (now - lastValuesAt < VALUES_REFRESH_MS) return
+        lastValuesAt = now
         val p = resp.trim().split(" ")
         val live = p.size >= 5 && p[0] == "live"
-        valuesView.text = if (live) {
-            "L, мм: ${p[1]}\nF, Н: ${p[2]}\nD, %: ${p[3]}"
+        val l = if (live) p[1].toFloatOrNull() else null
+        val f = if (live) p[2].toFloatOrNull() else null
+        val d = if (live) p[3].toFloatOrNull() else null
+        // На индикаторе L знак инвертирован: перемещение вверх показывается
+        // как плюс. В текстовой строке и на ESP значение остаётся прежним.
+        levelL.setValue(l?.let { -it })
+        // ESP отдаёт F в ньютонах; на шкале силы удобнее миллиньютоны.
+        gaugeF.setValue(f?.let { it * 1000f })
+        val ok = l != null && f != null && d != null
+        // Моноширинный шрифт и поля постоянной ширины: буквы и цифры
+        // остаются на своих местах в строке.
+        valuesView.text = if (ok) {
+            String.format(Locale.US, "L, мм: %9.3f\nF, Н:  %9.3f\nD, %%:  %9.3f", l, f, d)
         } else {
-            "L, мм: —\nF, Н: —\nD, %: —"
+            String.format(Locale.US, "L, мм: %9s\nF, Н:  %9s\nD, %%:  %9s", "—", "—", "—")
         }
-        valuesView.setTextColor(if (live) 0xFF000000.toInt() else 0xFF9E9E9E.toInt())
+        valuesView.setTextColor(if (ok) 0xFF000000.toInt() else 0xFF9E9E9E.toInt())
     }
 
     override fun onDestroy() {
@@ -628,6 +769,12 @@ class MainActivity : Activity() {
         private const val NO_LINK = "нет связи"
         private const val TAG = "PultVoice"
         private const val POLL_MS = 400L
+
+        /** Резервный HTTP-опрос /data, когда WebSocket не даёт свежих кадров. */
+        private const val FALLBACK_POLL_MS = 200L
+
+        /** Как часто обновлять показания L/F/D на экране, мс. */
+        private const val VALUES_REFRESH_MS = 1000L
 
         /** Как часто переспрашивать тип машины (/machine), мс. */
         private const val MACHINE_POLL_MS = 3000L
