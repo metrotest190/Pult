@@ -265,7 +265,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         valuesView = TextView(this).apply {
-            text = "L, мм: —\nF, Н: —\nD, %: —"
+            text = String.format(Locale.US, "L, мм: %9s\nF, Н:  %9s\nD, %%:  %9s", "—", "—", "—")
             textSize = 15f
             typeface = Typeface.MONOSPACE
             setPadding(0, 4, 0, 4)

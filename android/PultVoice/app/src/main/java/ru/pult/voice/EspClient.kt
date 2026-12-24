@@ -67,8 +67,8 @@ class EspClient(
     @Volatile private var wsGen = 0
     @Volatile private var wsShutdown = false
     @Volatile private var lastLiveAt = 0L
-    private var wsAttempt = 0          // только главный поток
-    private var wsHost = ""            // только главный поток
+    private var wsAttempt = 0          // только wsHandler
+    @Volatile private var wsHost = ""  // главный поток и wsHandler
     private val wsReconnect = Runnable { connectWebSocket() }
 
     init {
@@ -283,11 +283,13 @@ class EspClient(
     /**
      * Сразу отправить ход/новую скорость в быструю очередь и перезапустить
      * heartbeat. Быстрая очередь одна и FIFO, поэтому старт, скорость и стоп
-     * исполняются в порядке вызовов, без гонок между собой.
+     * исполняются в порядке вызовов, без гонок между собой. Повтор старта при
+     * обрыве WS не нужен: если ход ещё идёт, его повторит следующий heartbeat
+     * через 120 мс; иначе старый старт мог бы выполниться после СТОП.
      */
     private fun sendHold() {
         val path = String.format(Locale.US, "/hw?c=%d&s=%.1f", holdDir, holdSpeed)
-        fast.execute { executeCommand(path, FAST_TIMEOUT_MS) }
+        fast.execute { executeCommand(path, FAST_TIMEOUT_MS, retryOnWsFail = false) }
         hold.removeCallbacks(holdBeat)
         hold.postDelayed(holdBeat, BEAT_MS)
     }
@@ -376,7 +378,8 @@ class EspClient(
 
     /**
      * Оборванные команды по WS повторяем по HTTP, чтобы стоп или ход не
-     * потерялись. Повторы heartbeat не нужны: следующий тик и так уйдёт по HTTP.
+     * потерялись. Повторы heartbeat и старта хода не нужны: следующий тик и
+     * так уйдёт по HTTP, а старый старт не должен сработать после СТОП.
      */
     private fun failPending(failed: List<Pending>, retryHttp: Boolean) {
         val retries = ArrayList<Pending>()
