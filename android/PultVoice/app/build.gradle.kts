@@ -38,4 +38,6 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.18.1@aar")
     // Постоянный WebSocket-канал к ESP (телеметрия push и команды).
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Детектор речи Silero VAD (ONNX) перед Vosk.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 }

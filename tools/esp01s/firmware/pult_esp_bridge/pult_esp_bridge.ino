@@ -29,11 +29,12 @@
  * Пока к порту 5000 подключён клиент, HTTP-страница не обслуживается:
  * мост отдаёт весь цикл шине, чтобы не терять байты.
  *
- * Слежение за силой (включено после старта; /force?c=1 включает, /force?c=0
- * или кнопка «СЛЕЖЕНИЕ F» выключает): пока стенд стоит,
+ * Слежение за силой (включено всегда после старта; выключают только
+ * /force?c=0, кнопка «СЛЕЖЕНИЕ F» и TCP-клиент): пока стенд стоит,
  * рост F от нуля запускает ход в сторону, снимающую силу, и шток едет, пока
- * F не вернётся к нулю. Ручные кнопки, /zero, /cal и TCP-клиент выключают
- * этот режим; /force?d=1|-1 меняет сторону для F > нуля без перепрошивки.
+ * F не вернётся к нулю. Ручные кнопки, /hw (включая «стоп»), /zero и /cal
+ * не выключают режим, а только уступают ему на время ручной команды.
+ * /force?d=1|-1 меняет сторону для F > нуля без перепрошивки.
  *
  * Programming: GPIO0 замкнуть на GND, подать питание, прошить esptool.
  * После прошивки GPIO0 от GND отсоединить.
@@ -162,6 +163,15 @@ bool tcpMotionActive = false;
 // телеметрия идёт раз в ~0.3 с, короткий удар растягивается на 2–4 кадра).
 #define FORCE_IMPACT_HOLD_MS  1500UL
 #define FORCE_IMPACT_RAMP_MS  1000UL  // разгон от минимума до максимума
+// Ход от удара без следующего удара не дольше 5 с: одиночный ложный
+// импульс не должен гнать шток в упор. Длительное нажатие (> 1.5 с)
+// переходит в обычное слежение и этому пределу не подчиняется.
+#define FORCE_IMPACT_MAX_MS   5000UL
+// Упор или заклинивание: команда на ход есть, а перемещение L не меняется
+// FORCE_STALL_CHECK_MS — стоп. За 0.5 с при минимальной скорости 2.5 мм/с
+// шток проходит больше 1 мм, так что неизменный L — это точно упор.
+#define FORCE_STALL_CHECK_MS  500UL
+#define FORCE_STALL_STEP_MM   0.05f   // изменение L, которое считается движением, мм
 // Одиночный импульс: удар может попасть в один кадр телеметрии и дать
 // отклонение меньше обычного порога запуска (шум 1.7 мН, удар ~3.4 мН).
 // Ловим его по скачку от предыдущего кадра; перед ударом сила была в покое.
@@ -183,7 +193,7 @@ bool tcpMotionActive = false;
 #define FORCE_FULL_N          0.050f  // сила полной скорости, Н (фиксировано)
 #define FORCE_SPEED_UPDATE_MS 250UL   // как часто пересчитывать скорость на ходу
 #define FORCE_SPEED_STEP      0.5f    // переслать скорость, если изменилась на столько
-bool forceMode = true;  // слежение включено сразу после старта; выключают ручные команды и /force?c=0
+bool forceMode = true;  // слежение включено всегда; выключают только /force?c=0, страница и TCP
 int forcePosDirection = FORCE_POS_DIRECTION;  // можно поменять на ходу: /force?d=-1
 float forceSpeed = 0.0f;  // 0 - скорость по силе, >0 - фиксированная (/force?s=)
 float forceSentSpeed = 0.0f;      // скорость, которую сейчас знает плата
@@ -192,7 +202,15 @@ bool forceHaveBaseline = false;
 int forceDir = 0;
 bool forceImpact = false;         // ход запущен одиночным ударом
 bool forceImpactArmed = false;    // ждём следующий удар (сила вернулась в покой)
+// Удар, попавший в два кадра подряд: сила ещё растёт (первый кадр — начало,
+// второй — пик). Это всё ещё один удар, а не второй. Второй удар узнаём
+// только после того, как сила уже пошла на спад (forceImpactFalling).
+bool forceImpactFalling = false;
+float forceImpactPrevAbs = 0.0f;  // |F - ноль| в прошлом кадре хода от удара
 bool forceWaitRest = false;       // после удара-стопа сила ещё не вернулась в покой
+float forceLRef = 0.0f;           // L при последнем замеченном движении
+uint32_t forceLStamp = 0;         // когда L последний раз менялся на ходу
+unsigned long forceLSeenStamp = 0; // кадр телеметрии, уже учтённый в проверке L
 float forceBaseline = 0.0f;
 uint32_t forceStartStamp = 0;
 uint32_t forceBeatStamp = 0;
@@ -718,6 +736,7 @@ void forceStop(const char *reason, bool rebase = true) {
   forceDir = 0;
   forceImpact = false;
   forceImpactArmed = false;
+  forceImpactFalling = false;
   stopMotionWatchdog();
   if (rebase) forceBaseline = readF;
   else forceWaitRest = true;
@@ -739,6 +758,39 @@ void forceOff(const char *reason) {
   Serial1.print("сила: режим выключен, ");
   Serial1.println(reason);
 }
+
+// Ручная команда не выключает слежение за силой, а только уступает ему:
+// если слежение вело шток — остановить его, а ноль силы заново взять по
+// первому кадру после ручной команды. После «стоп» режим сразу продолжает
+// следить, без /force?c=1.
+void forceYield(const char *reason) {
+  if (forceDir) forceStop(reason);
+  forceWaitRest = false;
+  forceHaveBaseline = false;
+  forceSmoothValid = false;
+  forceResumeAt = millis() + FORCE_SETTLE_MS;
+}
+
+// Включить слежение за силой (после /force?c=0, TCP-клиента и т.п.).
+void forceOn() {
+  if (forceDir) forceStop("перезапуск режима");
+  forceMode = true;
+  forceWaitRest = false;
+  forceHaveBaseline = false;
+  forceSmoothValid = false;
+  forceSmooth = 0.0f;
+  forceResumeAt = 0;
+  forceBaselineStamp = millis();
+}
+
+// Возврат к нулю на ходу: пока шток едет к L = 0, слежение не запускает
+// свой ход, иначе его цель перебила бы возврат. Снимается по приходу штока
+// в ноль или по таймауту.
+bool forceZeroing = false;
+uint32_t forceZeroStart = 0;
+#define FORCE_ZEROING_TIMEOUT_MS 30000UL
+// Режим выключил TCP-клиент: после его отключения включим слежение обратно.
+bool forceOffByTcp = false;
 
 // Скорость хода в слежении: слабое нажатие - медленно и точно, сильное -
 // быстрее снимает нагрузку. Проскок за задержку кадра пропорционален скорости.
@@ -859,25 +911,51 @@ void serviceForce() {
   }
 
   if (forceDir) {
+    // Упор/заклинивание: команда на ход есть, а L не меняется 0.5 с — стоп.
+    // Смотрим только новые кадры телеметрии: L обновляется вместе с ними.
+    if (readStamp != forceLSeenStamp) {
+      forceLSeenStamp = readStamp;
+      if (fabs(readL - forceLRef) >= FORCE_STALL_STEP_MM) {
+        forceLRef = readL;
+        forceLStamp = millis();
+      }
+    }
+    if ((unsigned long)(millis() - forceLStamp) >= FORCE_STALL_CHECK_MS) {
+      forceStop("L не меняется (упор)");
+      return;
+    }
     if (forceImpact) {
+      // Одиночный удар не должен гнать шток бесконечно: нет следующего
+      // удара за FORCE_IMPACT_MAX_MS — стоп (длительное нажатие сюда не
+      // доходит, оно раньше переходит в обычное слежение).
+      if ((unsigned long)(millis() - forceStartStamp) >= FORCE_IMPACT_MAX_MS) {
+        forceStop("удар без продолжения");
+        return;
+      }
       // Ход от удара. Ждём, пока сила вернётся в покой; если она ушла
       // быстро (одиночный удар) — продолжаем на максимуме и ловим
       // следующий удар. Если сила держится дольше FORCE_IMPACT_HOLD_MS —
       // это длительное нажатие, переходим к обычному слежению ниже.
       if (!forceImpactArmed) {
-        if (fabs(delta) <= FORCE_IMPACT_REST_N) {
+        float ad = fabs(delta);
+        if (ad <= FORCE_IMPACT_REST_N) {
           forceImpactArmed = true;
-        } else if ((unsigned long)(millis() - forceStartStamp) >= FORCE_IMPACT_HOLD_MS) {
-          forceImpact = false;
+        } else {
+          // Сила уже спадает после пика — теперь резкий рост будет новым ударом.
+          if (ad < forceImpactPrevAbs) forceImpactFalling = true;
+          forceImpactPrevAbs = ad;
+          if ((unsigned long)(millis() - forceStartStamp) >= FORCE_IMPACT_HOLD_MS) {
+            forceImpact = false;
+          }
         }
       }
       if (forceImpact) {
         // Следующий удар в любом направлении — стоп. Смотрим сырую силу,
-        // а не сглаженную: её хвост от первого удара ещё не опал. Если
-        // прошлый удар ещё не опал до покоя, новый узнаём по резкому
-        // нарастанию |F| за кадр.
+        // а не сглаженную: её хвост от первого удара ещё не опал.
+        // Пока сила только растёт (удар занял два кадра), это тот же самый
+        // удар: второй узнаём по росту только после спада.
         bool nextImpact = forceImpactArmed ? (fabs(delta) >= FORCE_TRIGGER_N)
-            : (fabs(forceStep) >= FORCE_FAST_TRIGGER_N &&
+            : (forceImpactFalling && fabs(forceStep) >= FORCE_FAST_TRIGGER_N &&
                fabs(delta) > fabs(delta - forceStep));
         if (nextImpact) {
           forceStop("следующий удар", false);
@@ -945,6 +1023,15 @@ void serviceForce() {
 
   // Реагируем только на обездвиженном стенде и не во время ручного хода.
   if (motionWatchdogActive || tcpMotionActive) return;
+  // Пока шток едет в ноль по /zero, свой ход не запускаем.
+  if (forceZeroing) {
+    if (fabs(readL) <= 1.0f || (uint32_t)(millis() - forceZeroStart) >= FORCE_ZEROING_TIMEOUT_MS) {
+      forceZeroing = false;
+      forceHaveBaseline = false;
+      forceResumeAt = millis() + FORCE_SETTLE_MS;
+    }
+    return;
+  }
   if ((int32_t)(millis() - forceResumeAt) < 0) return;
 
   // После остановки ударом ждём, пока сила вернётся в покой, иначе
@@ -979,8 +1066,13 @@ void serviceForce() {
   forceDir = (delta > 0) ? forcePosDirection : -forcePosDirection;
   forceImpact = true;   // сперва считаем, что это одиночный удар
   forceImpactArmed = false;
+  forceImpactFalling = false;
+  forceImpactPrevAbs = fabs(delta);
   forceStartStamp = millis();
   forceBeatStamp = millis();
+  forceLRef = readL;            // слежение за упором начинается с текущего L
+  forceLStamp = millis();
+  forceLSeenStamp = readStamp;
   float speed = forceImpactSpeedAt(0);  // удар — старт с минимальной скорости
   forceSentSpeed = speed;
   forceSpeedStamp = millis();
@@ -1232,7 +1324,9 @@ bool handleCommand(const String &req, String &out) {
   if (req.startsWith("GET /hw")) {
     int value = paramC(req);
     float speed = paramSpeed(req);
-    forceOff("ручной ход");  // ручные кнопки главнее слежения за силой
+    // Ручной ход и «стоп» не выключают слежение за силой: на время ручного
+    // хода оно уступает, а после «стоп» сразу продолжает следить.
+    forceYield("ручной ход");
     if (value == 0 || speed <= 0.0f) {
       stopMotionWatchdog();
       out = "stop";
@@ -1250,14 +1344,16 @@ bool handleCommand(const String &req, String &out) {
     return true;
   }
   if (req.startsWith("GET /zero")) {
-    forceOff("возврат к 0");
+    forceYield("возврат к 0");
     stopMotionWatchdog();
     send_target(0.0);
+    forceZeroing = true;      // пока шток едет к нулю, свой ход не запускаем
+    forceZeroStart = millis();
     out = "zero";
     return true;
   }
   if (req.startsWith("GET /cal")) {
-    forceOff("обнуление");
+    forceYield("обнуление");
     stopMotionWatchdog();
     send_zero();
     out = "zeroed";
@@ -1296,14 +1392,7 @@ bool handleCommand(const String &req, String &out) {
                                   : String("s=auto");
       out = body;
     } else if (paramC(req) != 0) {
-      if (forceDir) forceStop("перезапуск режима");
-      forceMode = true;
-      forceWaitRest = false;
-      forceHaveBaseline = false;
-      forceSmooth = 0.0f;
-      forceSmoothValid = false;
-      forceResumeAt = 0;
-      forceBaselineStamp = millis();
+      forceOn();
       Serial1.println("сила: режим включён");
       out = "on";
     } else {
@@ -1729,6 +1818,11 @@ void loop() {
     bridgeActive = false;
     stopMotionWatchdog();
     if (wasTcpMotion) send_cmd(NE_CMD_STOP_PISTON);
+    if (forceOffByTcp) {
+      forceOffByTcp = false;
+      forceOn();
+      Serial1.println("сила: режим включён после TCP-клиента");
+    }
   }
 
   // Новый клиент моста (один за раз: шина всё равно полудуплексная).
@@ -1741,6 +1835,7 @@ void loop() {
       bridgeActive = true;
       tcpMotionActive = false;
       tcpFrameLen = 0;
+      if (forceMode) forceOffByTcp = true;
       forceOff("подключён TCP-клиент");  // с ПК управляет клиент, не ESP
       forceMachineTypeCheck();           // уточнить тип машины
       Serial1.println("мост: клиент подключён");

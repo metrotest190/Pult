@@ -40,6 +40,30 @@ object VoiceCommand {
     private const val MAX_SPEED = 50
     const val WAKE_WORD = "маруся"
 
+    /** Голос для шутки на кодовое слово. */
+    enum class Gender { MALE, FEMALE }
+
+    /** Шутка-ответ на «маруся» без команды. */
+    data class WakeJoke(val text: String, val gender: Gender)
+
+    /** Шутки по кругу: каждый второй раз на чистое «маруся» телефон отвечает одной из них. */
+    val WAKE_JOKES: List<WakeJoke> = listOf(
+        WakeJoke("Сам ты Маруся", Gender.MALE),
+        WakeJoke("У меня сегодня выходной", Gender.FEMALE),
+        WakeJoke("Шалунишка", Gender.FEMALE),
+        WakeJoke("А вас как зовут?", Gender.FEMALE),
+        WakeJoke("Кто здесь?", Gender.FEMALE),
+        WakeJoke("А для вас Марья Ивановна", Gender.FEMALE),
+        WakeJoke("Все, я увольняюсь", Gender.FEMALE),
+        WakeJoke("Не хочу с тобой разговаривать, позовите Андрея", Gender.FEMALE),
+        WakeJoke("Я тузик, тащи грелку порву ее", Gender.MALE),
+        WakeJoke("У нас обед", Gender.FEMALE),
+        WakeJoke("Ты уверен?", Gender.MALE),
+        WakeJoke("Подожди, не видишь я занята", Gender.FEMALE),
+        WakeJoke("У меня сегодня болит голова, сам справишься", Gender.FEMALE),
+        WakeJoke("А налево не хочешь?", Gender.FEMALE),
+    )
+
     // Фраза -> действие. Словарь голосового пульта закрытый; в одной записи
     // может быть несколько фраз подряд («вниз быстрее», «медленнее стоп»).
     private val PHRASES: Map<String, Action> = linkedMapOf(

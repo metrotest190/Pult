@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.text.InputType
 import android.util.Log
 import android.view.Gravity
@@ -89,6 +90,15 @@ class MainActivity : Activity() {
         }
     }
     private var tts: TextToSpeech? = null
+    /** Голоса TTS для шуток: мужской и женский; null — голос движка по умолчанию. */
+    private var maleVoice: Voice? = null
+    private var femaleVoice: Voice? = null
+    /** Высота тона для мужского голоса: ниже 1.0, если отдельного мужского голоса нет. */
+    private var malePitch = 1f
+    /** Сколько раз услышали чистое «маруся»; каждый второй раз — шутка. */
+    private var wakeCount = 0
+    /** Следующая шутка из VoiceCommand.WAKE_JOKES. */
+    private var jokeIndex = 0
     private var model: Model? = null
     private var modelReady = false
     private var resumed = false
@@ -177,6 +187,7 @@ class MainActivity : Activity() {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = Locale("ru", "RU")
+                pickVoices()
                 // Своя озвучка идёт из динамика в микрофон: пока она звучит,
                 // распознанные слова не выполняем, иначе телефон сам себе даёт команды.
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -197,6 +208,33 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO)
         }
         initModel()
+    }
+
+    /**
+     * Выбрать мужской и женский русские голоса движка. У Google TTS мужские
+     * коды русских голосов — ru-ru-x-rud и ru-ru-x-ruf, женские — ru-ru-x-dfc,
+     * ru-ru-x-ruc, ru-ru-x-rue; служебный ru-RU-language не берём.
+     * Если мужского голоса нет, берём женский и понижаем тон в speak().
+     * Сеть не нужна: предпочитаем локальные голоса.
+     */
+    private fun pickVoices() {
+        val t = tts ?: return
+        val ruAll = t.voices.orEmpty().filter { it.locale.language == "ru" }
+        val ruLocal = ruAll.filter { !it.isNetworkConnectionRequired }.ifEmpty { ruAll }
+        Log.i(TAG, "TTS голоса ru: " + ruAll.joinToString { it.name })
+        if (ruLocal.isEmpty()) return
+        val male = ruLocal.firstOrNull { v ->
+            listOf("-rud", "-ruf").any { v.name.contains(it) } ||
+                Regex("(^|[-_ ])male($|[-_ ])").containsMatchIn(v.name.lowercase())
+        }
+        val female = ruLocal.firstOrNull { v ->
+            listOf("-dfc", "-ruc", "-rue").any { v.name.contains(it) }
+        } ?: ruLocal.firstOrNull { v -> v == t.defaultVoice && v.name != "ru-RU-language" }
+            ?: ruLocal.first()
+        femaleVoice = female
+        maleVoice = male
+        malePitch = if (male != null) 1f else MALE_FALLBACK_PITCH
+        Log.i(TAG, "TTS голоса: женский=${female.name}, мужской=${male?.name ?: "нет, тон x$MALE_FALLBACK_PITCH"}")
     }
 
     private fun buildUi(): FrameLayout {
@@ -531,15 +569,56 @@ class MainActivity : Activity() {
             AudioFormat.ENCODING_PCM_16BIT,
             bufSize)
         val buf = ByteArray(640)  // 20 мс при 16 кГц, 16 бит: меньше задержка подачи в Vosk
+        val norm = AudioNormalizer()
+        // VAD отсекает тишину и шум до Vosk; без модели звук идёт как раньше.
+        val gate = SileroVad.create(this)?.let { vad ->
+            Log.i(TAG, "VAD: Silero включён")
+            SpeechGate(vad)
+        }
+        var lastGainLog = 0L
         try {
             audio.startRecording()
             while (listening) {
                 val n = audio.read(buf, 0, buf.size)
-                if (n > 0 && rec.acceptWaveForm(buf, n)) handleResult(rec.result)
+                if (n > 0) {
+                    val g = norm.process(buf, n)
+                    // Усиление менялось заметно — показать уровень в логе.
+                    val now = SystemClock.uptimeMillis()
+                    if (g > 1.05f && now - lastGainLog > 2000L) {
+                        lastGainLog = now
+                        Log.i(TAG, "громкость: усиление x${String.format(Locale.US, "%.1f", g)}")
+                    }
+                    if (gate != null) {
+                        gate.process(buf, n,
+                            onFrame = { fb, fl ->
+                                if (rec.acceptWaveForm(fb, fl)) handleResult(rec.result)
+                            },
+                            // Конец речи: забрать остаток фразы и сбросить Vosk,
+                            // чтобы обрывки между командами не склеивались.
+                            onSpeechEnd = {
+                                val partial = rec.partialResult
+                                val fin = rec.finalResult
+                                // Если Vosk не завершил фразу, но в частичном
+                                // результате есть слова — не теряем команду
+                                // (особенно «стоп» в шуме).
+                                val finText = JSONObject(fin).optString("text", "").trim()
+                                val partialText = JSONObject(partial).optString("text", "").trim()
+                                val text = if (finText.isEmpty() && partialText.isNotEmpty()) partialText else finText
+                                Log.i(TAG, "VAD: конец речи, кадров ${gate.speechFrames}, " +
+                                    "p=${String.format(Locale.US, "%.2f", gate.speechMaxProb)}, " +
+                                    "текст: ${text.ifEmpty { "—" }}")
+                                handleResult(if (finText.isEmpty() && partialText.isNotEmpty()) partial else fin)
+                            })
+                    } else if (rec.acceptWaveForm(buf, n)) {
+                        handleResult(rec.result)
+                    }
+                }
             }
         } catch (e: Exception) {
             setStatus("ошибка записи: ${e.message}")
         } finally {
+            norm.reset()
+            runCatching { gate?.close() }
             runCatching { audio.stop() }
             audio.release()
             rec.close()
@@ -562,6 +641,19 @@ class MainActivity : Activity() {
         main.post {
             val parsed = VoiceCommand.parse(text)
             if (parsed.wake) armVoice()  // «маруся» включает голос на 30 с
+            // Чистое «маруся» без команды: каждый второй раз телефон отвечает
+            // шуткой из списка, голос — по полу шутки. Голос при этом всё равно включён.
+            if (parsed.wake && parsed.actions.isEmpty()) {
+                wakeCount++
+                if (wakeCount % 2 == 0) {
+                    val joke = VoiceCommand.WAKE_JOKES[jokeIndex % VoiceCommand.WAKE_JOKES.size]
+                    jokeIndex++
+                    Log.i(TAG, "шутка (${joke.gender}): ${joke.text}")
+                    showCommand("«$text» → ${joke.text}")
+                    speak(joke.text, joke.gender)
+                    return@post
+                }
+            }
             // Без «маруси» и без активного таймера проходит только «стоп».
             val allowed = parsed.actions.filter {
                 voiceArmed || it is VoiceCommand.Action.Stop
@@ -652,9 +744,14 @@ class MainActivity : Activity() {
         speak(text)
     }
 
-    private fun speak(text: String) {
+    private fun speak(text: String, gender: VoiceCommand.Gender = VoiceCommand.Gender.FEMALE) {
         val t = tts ?: return
         ttsMuteUntil = Long.MAX_VALUE
+        // Голос и тон под пол шутки; если движок не принял голос, остаётся текущий.
+        val male = gender == VoiceCommand.Gender.MALE
+        val voice = if (male) maleVoice else femaleVoice
+        if (voice != null) t.setVoice(voice)
+        t.setPitch(if (male) malePitch else 1f)
         if (t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pult-voice") != TextToSpeech.SUCCESS) {
             ttsMuteUntil = 0L
         }
@@ -784,6 +881,9 @@ class MainActivity : Activity() {
         private const val VOICE_ACTIVE_MS = 30_000L
         /** Сколько после конца озвучки не слушать её хвост. */
         private const val TTS_TAIL_MS = 600L
+
+        /** Тон для «мужского» голоса, если отдельного мужского голоса в движке нет. */
+        private const val MALE_FALLBACK_PITCH = 0.65f
 
         /** Наклон: мёртвая зона и угол полной скорости, градусы от «ровно». */
         private const val TILT_DEADZONE_DEG = 3f
