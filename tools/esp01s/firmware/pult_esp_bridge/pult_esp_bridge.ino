@@ -127,6 +127,7 @@ bool tcpMotionActive = false;
 // порог, то есть запускающий выброс был возможен без нажатия. Порог поднят
 // вдвое; 0.004 Н на этом стенде — всё ещё заведомо начало касания.
 #define FORCE_TRIGGER_N       0.004f  // рост сглаженной силы, при котором ход, Н
+#define FORCE_BASELINE_N      5       // число кадров для усреднения нуля
 #define FORCE_RELEASE_N       0.001f  // возврат сглаженной силы к нулю, при котором стоп, Н
                                       // (обязан быть меньше порога запуска)
 #define FORCE_FAST_TRIGGER_N  0.010f  // рост мгновенной силы, при котором ход
@@ -166,7 +167,6 @@ bool tcpMotionActive = false;
 // Ход от удара без следующего удара не дольше 5 с: одиночный ложный
 // импульс не должен гнать шток в упор. Длительное нажатие (> 1.5 с)
 // переходит в обычное слежение и этому пределу не подчиняется.
-#define FORCE_IMPACT_MAX_MS   5000UL
 // Упор или заклинивание: команда на ход есть, а перемещение L не меняется
 // FORCE_STALL_CHECK_MS — стоп. За 0.5 с при минимальной скорости 2.5 мм/с
 // шток проходит больше 1 мм, так что неизменный L — это точно упор.
@@ -175,7 +175,7 @@ bool tcpMotionActive = false;
 // Одиночный импульс: удар может попасть в один кадр телеметрии и дать
 // отклонение меньше обычного порога запуска (шум 1.7 мН, удар ~3.4 мН).
 // Ловим его по скачку от предыдущего кадра; перед ударом сила была в покое.
-#define FORCE_IMPULSE_JUMP_N  0.0025f // порог скачка/отклонения для удара
+#define FORCE_IMPULSE_JUMP_N  0.008f  // порог скачка/отклонения для удара (поднят от шума)
 #define FORCE_IMPULSE_PREV_N  0.0015f // предыдущий кадр был у нуля
 #define FORCE_IMPACT_REST_N   0.003f  // сырая |F-ноль| в покое (шум до 0.0025 Н)
 #define FORCE_SETTLE_MS       150UL   // пауза после стопа перед новым запуском
@@ -207,11 +207,14 @@ bool forceImpactArmed = false;    // ждём следующий удар (си�
 // только после того, как сила уже пошла на спад (forceImpactFalling).
 bool forceImpactFalling = false;
 float forceImpactPrevAbs = 0.0f;  // |F - ноль| в прошлом кадре хода от удара
+uint32_t forceLastTriggerStamp = 0;  // дебаунс: время последнего запуска хода
 bool forceWaitRest = false;       // после удара-стопа сила ещё не вернулась в покой
 float forceLRef = 0.0f;           // L при последнем замеченном движении
 uint32_t forceLStamp = 0;         // когда L последний раз менялся на ходу
 unsigned long forceLSeenStamp = 0; // кадр телеметрии, уже учтённый в проверке L
 float forceBaseline = 0.0f;
+float forceBaselineAcc = 0.0f;  // сумма F для усреднения базовой линии
+uint8_t forceBaselineCount = 0; // сколько кадров набрали для среднего
 uint32_t forceStartStamp = 0;
 uint32_t forceBeatStamp = 0;
 uint32_t forceResumeAt = 0;
@@ -755,6 +758,8 @@ void forceOff(const char *reason) {
   if (!forceMode) return;
   forceMode = false;
   forceHaveBaseline = false;
+  forceBaselineAcc = 0.0f;
+  forceBaselineCount = 0;
   Serial1.print("сила: режим выключен, ");
   Serial1.println(reason);
 }
@@ -767,6 +772,8 @@ void forceYield(const char *reason) {
   if (forceDir) forceStop(reason);
   forceWaitRest = false;
   forceHaveBaseline = false;
+  forceBaselineAcc = 0.0f;
+  forceBaselineCount = 0;
   forceSmoothValid = false;
   forceResumeAt = millis() + FORCE_SETTLE_MS;
 }
@@ -777,6 +784,8 @@ void forceOn() {
   forceMode = true;
   forceWaitRest = false;
   forceHaveBaseline = false;
+  forceBaselineAcc = 0.0f;
+  forceBaselineCount = 0;
   forceSmoothValid = false;
   forceSmooth = 0.0f;
   forceResumeAt = 0;
@@ -826,14 +835,25 @@ void serviceForce() {
     if (forceMode) {
       if (forceDir) forceStop("нет телеметрии");
       forceHaveBaseline = false;
+      forceBaselineAcc = 0.0f;
+      forceBaselineCount = 0;
     }
     return;
   }
 
   if (!forceHaveBaseline) {
-    forceBaseline = readF;   // ноль силы при первом кадре телеметрии
-    forceHaveBaseline = true;
-    forcePrevValid = false;  // шаг между кадрами считаем со следующего
+    // Усредняем первые FORCE_BASELINE_N кадров, чтобы дрейф одного
+    // кадра не сдвигал ноль.
+    forceBaselineAcc += readF;
+    forceBaselineCount++;
+    if (forceBaselineCount >= FORCE_BASELINE_N) {
+      forceBaseline = forceBaselineAcc / (float)forceBaselineCount;
+      forceHaveBaseline = true;
+      forceBaselineAcc = 0.0f;
+      forceBaselineCount = 0;
+      forcePrevValid = false;  // шаг между кадрами считаем со следующего
+    }
+    return;  // пока собираем базовую линию — не реагируем на силу
   }
 
   // Шаг силы между кадрами: нажатие даёт большой шаг, дрейф нуля — малый.
@@ -925,17 +945,11 @@ void serviceForce() {
       return;
     }
     if (forceImpact) {
-      // Одиночный удар не должен гнать шток бесконечно: нет следующего
-      // удара за FORCE_IMPACT_MAX_MS — стоп (длительное нажатие сюда не
-      // доходит, оно раньше переходит в обычное слежение).
-      if ((unsigned long)(millis() - forceStartStamp) >= FORCE_IMPACT_MAX_MS) {
-        forceStop("удар без продолжения");
-        return;
-      }
       // Ход от удара. Ждём, пока сила вернётся в покой; если она ушла
       // быстро (одиночный удар) — продолжаем на максимуме и ловим
       // следующий удар. Если сила держится дольше FORCE_IMPACT_HOLD_MS —
       // это длительное нажатие, переходим к обычному слежению ниже.
+      // Стоп — только по /stop или по датчику упора (L не меняется 0.5 с).
       if (!forceImpactArmed) {
         float ad = fabs(delta);
         if (ad <= FORCE_IMPACT_REST_N) {
@@ -1028,6 +1042,8 @@ void serviceForce() {
     if (fabs(readL) <= 1.0f || (uint32_t)(millis() - forceZeroStart) >= FORCE_ZEROING_TIMEOUT_MS) {
       forceZeroing = false;
       forceHaveBaseline = false;
+      forceBaselineAcc = 0.0f;
+      forceBaselineCount = 0;
       forceResumeAt = millis() + FORCE_SETTLE_MS;
     }
     return;
@@ -1057,10 +1073,15 @@ void serviceForce() {
   // не дотянуть до обычных порогов 4/10 мН, но скачок от нуля виден.
   bool impulseHit = forceImpulseRise(delta, forceStep) &&
                     fabs(delta - forceStep) <= FORCE_IMPULSE_PREV_N;
+  // Дебаунс 500 мс: не запускать ход чаще, чем раз в полсекунды.
+  if (impulseHit && (unsigned long)(millis() - forceLastTriggerStamp) < 500UL) {
+    impulseHit = false;
+  }
   if (!impulseHit &&
       fabs(forceSmooth) < FORCE_TRIGGER_N && fabs(delta) < FORCE_FAST_TRIGGER_N) {
     return;
   }
+  forceLastTriggerStamp = millis();
 
   forceSmooth = delta;  // слежение за силой стартует с текущего значения
   forceDir = (delta > 0) ? forcePosDirection : -forcePosDirection;
@@ -1379,6 +1400,8 @@ bool handleCommand(const String &req, String &out) {
     // ушёл в стороне быстрее, чем ноль успевает подтянуться (дрейф > 0.3 мН/с).
     if (req.indexOf("z=1") > 0) {
       forceHaveBaseline = false;
+      forceBaselineAcc = 0.0f;
+      forceBaselineCount = 0;
       forceSmoothValid = false;
       forceWinCount = 0;
       forceQuiet = false;
